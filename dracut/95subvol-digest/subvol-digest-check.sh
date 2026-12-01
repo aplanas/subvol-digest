@@ -35,8 +35,14 @@ for word in $(cat /proc/cmdline); do
     esac
 done
 
+# Without an expected digest it only measures, and a failure (for
+# example, a filesystem with crc32c checksums) must not stop the boot
 # shellcheck disable=SC2086
 if ! digest="$(subvol-digest $options /sysroot)"; then
+    if [ -z "$expected" ]; then
+        echo "Cannot compute the digest of the root subvolume, nothing measured"
+        exit 0
+    fi
     fail "Cannot compute the digest of the root subvolume."
 fi
 echo "Root subvolume digest: $digest"
