@@ -1,0 +1,13 @@
+[package]
+name = "subvol-guard"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+clap = { version = "4.6.1", features = ["derive"] }
+libbpf-rs = { version = "0.27.2", default-features = false }
+libc = "0.2.169"
+
+[build-dependencies]
+libbpf-cargo = { version = "0.27.2", default-features = false }

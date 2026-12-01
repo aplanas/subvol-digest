@@ -8,3 +8,6 @@ clap = { version = "4.6.1", features = ["derive"] }
 hex = "0.4.3"
 libc = "0.2.169"
 openssl = "0.10.80"
+
+[workspace]
+members = ["guard"]
