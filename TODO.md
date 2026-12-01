@@ -2,11 +2,39 @@
 
 ## Boot check
 
-- [ ] Compute the digest at the end of each transaction (snapper or
-      tukit plugin), after the snapshot is read-only and after the
-      `50-etc` plugin.
-- [ ] sdbootutil: add `subvol.digest=<hex>` to the boot entry of each
-      snapshot.
+- [ ] snapper plugin (`snapper/05-subvol-digest.snapper`): on
+      `set-read-only-post`, write the digest as a kernel command line
+      drop-in, `<snapshot>/etc/kernel/cmdline.d/90-subvol-digest.conf`.
+      sdbootutil adds it to the boot entry, without changes in
+      sdbootutil (tested on .220, and end to end on .212: a changed
+      snapshot shows the message and powers off).
+  - The drop-in is unique for each snapshot. A new snapshot gets a
+    copy of the `/etc` of its parent, with the drop-in of the parent:
+    replace it when the snapshot becomes read-only, remove it when it
+    becomes writable again. A rollback keeps it.
+  - [ ] SELinux policy module for the plugin (snapper plugins are
+        confined, each one has its own type).
+  - [ ] Refuse to write the digest when the snapshot has
+        `etc/selinux/.autorelabel` (until the relabel is done in the
+        transaction).
+  - [ ] kernel-install reads only `/etc/kernel/cmdline`: propose
+        `cmdline.d` upstream.
+
+## /etc
+
+- [ ] Old `/etc` (not the current snapshot): make it read-only when
+      the snapshot stops being the current one, record its digest, and
+      protect it with the guard. A rollback must then create a new
+      writable copy (change in tukit or `50-etc`).
+- [ ] Current `/etc`: measure its digest into the NvPCR at boot (no
+      enforcement).
+- [ ] New `/etc` (not booted yet): check it in the initrd before the
+      first boot merge (`transactional-update-sync-etc-state`, it runs
+      in the initrd at the same time as the root check). The expected
+      value can go in the same drop-in if the `/etc` digest leaves out
+      the whole `etc/kernel/cmdline.d` directory (everything in it
+      reaches the boot entry, which is measured). Needs an option in
+      subvol-digest to exclude a directory.
 - [x] Initrd service (`dracut/95subvol-digest`): compute the digest of
       `/sysroot` before switch-root. If it is not the value of
       `subvol.digest=`, stop the boot. Tested on .104.
