@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Check the digest of the root subvolume
+Documentation=https://github.com/aplanas/subvol-digest
+DefaultDependencies=no
+Requires=sysroot.mount
+After=sysroot.mount systemd-tpm2-setup-early.service
+Before=initrd.target initrd-switch-root.target
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/subvol-digest/check
+StandardOutput=journal+console
