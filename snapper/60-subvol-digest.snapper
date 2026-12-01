@@ -1,0 +1,75 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# snapper plugin: write the digest of a snapshot as a kernel command
+# line drop-in in the /etc of the snapshot:
+#
+#   <snapshot>/etc/kernel/cmdline.d/90-subvol-digest.conf
+#
+# The boot loader tool (for example sdbootutil) adds it to the boot
+# entry of the snapshot, and the initrd checks it.
+#
+# The drop-in belongs to one snapshot only:
+#
+# - create-snapshot-post: the new /etc is a copy of the /etc of the
+#   parent (made by the 50-etc plugin, so this plugin runs after it),
+#   with the drop-in of the parent.  Remove it.
+# - set-read-only-post, read-only: the snapshot is sealed.  Write its
+#   digest.  This runs before set-default-snapshot-post, where
+#   sdbootutil writes the boot entries.
+# - set-read-only-post, writable: the snapshot can change.  Remove the
+#   drop-in.
+#
+# A rollback does not change the read-only flag, so the snapshot keeps
+# the drop-in of its own transaction.
+#
+# Any failure exits with an error, so tukit discards the transaction
+# instead of making a snapshot the default with a missing or wrong
+# digest.
+
+CONFIG=/etc/subvol-digest.conf
+DROPIN=etc/kernel/cmdline.d/90-subvol-digest.conf
+
+event="$1"
+fs="$3"
+num="$4"
+
+case "$event" in
+    create-snapshot-post|set-read-only-post) ;;
+    *) exit 0 ;;
+esac
+[ "$fs" = btrfs ] || exit 0
+
+snapshot="/.snapshots/$num/snapshot"
+dropin="$snapshot/$DROPIN"
+
+# The drop-in must be outside the digest: /etc must be a subvolume
+# of its own (inode 256 is the root of a subvolume)
+[ "$(stat -c %i "$snapshot/etc" 2>/dev/null)" = 256 ] || exit 0
+
+fail() {
+    echo "subvol-digest: snapshot $num: $1" >&2
+    exit 1
+}
+
+if [ "$event" = create-snapshot-post ] || [ "$(btrfs property get "$snapshot" ro)" != "ro=true" ]; then
+    rm -f "$dropin" || fail "cannot remove $dropin"
+    exit 0
+fi
+
+OPTIONS=
+# shellcheck source=/dev/null
+[ ! -e "$CONFIG" ] || . "$CONFIG"
+
+# shellcheck disable=SC2086
+digest="$(/usr/bin/subvol-digest $OPTIONS "$snapshot")" || fail "cannot compute the digest"
+
+mkdir -p "${dropin%/*}" || fail "cannot create ${dropin%/*}"
+{
+    echo "subvol.digest=$digest"
+    if [ -n "$OPTIONS" ]; then
+        echo "subvol.digest.options=$(echo $OPTIONS | tr ' ' ',')"
+    fi
+} > "$dropin.new" || fail "cannot write $dropin.new"
+mv "$dropin.new" "$dropin" || fail "cannot write $dropin"
+echo "subvol-digest: snapshot $num digest $digest"
