@@ -7,12 +7,19 @@
       `50-etc` plugin.
 - [ ] sdbootutil: add `subvol.digest=<hex>` to the boot entry of each
       snapshot.
-- [ ] Initrd service: compute the digest of `/sysroot` before
-      switch-root. If it is not the value in the command line, stop
-      the boot.
-- [ ] Extend the digest into an NvPCR (for example `subvol`). NvPCRs
-      need a measured UKI boot (systemd-stub measures PCR 11); they do
-      not work with GRUB.
+- [x] Initrd service (`dracut/95subvol-digest`): compute the digest of
+      `/sysroot` before switch-root. If it is not the value of
+      `subvol.digest=`, stop the boot. Tested on .104.
+- [x] On failure, show a message and power off, instead of the
+      emergency shell (it runs after LUKS is unlocked, and it offers
+      Control-D). Tested on .104.
+- [x] Extend the digest into the NvPCR `subvol` (`nvpcr/subvol.nvpcr`).
+      NvPCRs need a measured UKI boot; they do not work with GRUB.
+- [ ] Agree on the NV index of `subvol` with systemd upstream (the
+      prototype uses 0x1d10280).
+- [ ] Pick a better event type than the default `phase`.
+- [ ] Build the UKIs in OBS with the subvol-digest package, so the
+      initrd has `subvol.nvpcr` and the check.
 
 ## Runtime protection
 
