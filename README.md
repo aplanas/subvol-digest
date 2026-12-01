@@ -163,7 +163,8 @@ The digest changes when you:
 - change one byte of a file,
 - change the mode, owner, mtime or an xattr,
 - rename, delete, link or reflink a file,
-- create a symlink.
+- create a symlink,
+- change a file and change it back, even with the clock set back.
 
 The digest does not change when you:
 

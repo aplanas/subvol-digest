@@ -17,7 +17,7 @@ use openssl::sha::Sha256;
 
 use crate::btrfs::{self, FsInfo, Item, Key, TreeSearch, le_u16, le_u32, le_u64};
 
-const FORMAT: &[u8] = b"subvol-digest v1";
+const FORMAT: &[u8] = b"subvol-digest v2";
 
 // Sizes of the packed on-disk structures
 const INODE_ITEM_SIZE: usize = 160;
@@ -261,6 +261,10 @@ impl Walker {
         s.u32(le_u32(d, 52)); // mode
         s.u64(le_u64(d, 56)); // rdev
         s.u64(self.inode_flags);
+        // The kernel increases sequence on every change, and userspace
+        // cannot set it: a change that is reverted, even with a forged
+        // ctime, still changes the digest
+        s.u64(le_u64(d, 72)); // sequence
         s.raw(&d[124..160]); // ctime, mtime, otime (not atime)
         Ok(())
     }
