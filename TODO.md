@@ -29,12 +29,14 @@
 
 ## /etc
 
-- [ ] Old `/etc` (not the current snapshot): make it read-only when
-      the snapshot stops being the current one, record its digest, and
-      protect it with the guard. A rollback must then create a new
-      writable copy (change in tukit or `50-etc`).
-- [ ] Current `/etc`: measure its digest into the NvPCR at boot (no
-      enforcement).
+- [x] Old `/etc` (snapshots older than the booted one): the guard
+      refuses to change its files (`--etc`). It stays a writable
+      subvolume, so a rollback works: the `/etc` of the booted snapshot
+      is not protected. Tested on .212, also snapshot deletion.
+- [x] Measure the `/etc` of the booted snapshot into the NvPCR at every
+      boot (no enforcement), before the first boot merge. The last
+      record of a snapshot is the state of its `/etc` when it stopped
+      being the booted one.
 - [ ] New `/etc` (not booted yet): check it in the initrd before the
       first boot merge (`transactional-update-sync-etc-state`, it runs
       in the initrd at the same time as the root check). The expected
@@ -61,7 +63,9 @@
 - [ ] Guard in Rust with libbpf-rs (`guard/`):
   - [x] refuse to clear `ro` on protected snapshots (`--root`,
         `--subvol`),
-  - [ ] protect the snapshots older than the booted one,
+  - [x] protect the snapshots older than the booted one (`--root`):
+        they can become writable (snapper must delete them), but their
+        files cannot change,
   - [x] refuse to open the root block devices for writing,
   - [ ] build it in OBS (`BuildRequires: clang libbpf-devel`),
   - [ ] load it from the initrd, before switch-root,
