@@ -4,20 +4,38 @@
 # Start subvol-guard in the initrd, and pin its links.
 #
 # Kernel command line:
-#   subvol-guard.devices=1   protect the block devices under the root
-#                            file system too.  This refuses LUKS header
+#   subvol-guard=snapshots   protect the booted snapshot, the older
+#                            snapshots and their /etc
+#   subvol-guard=devices     the same, and the block devices under the
+#                            root file system.  This refuses LUKS header
 #                            changes (enroll), resize and encryption
-#                            tools.  The command line is measured, so
-#                            removing it for one boot is noticed by the
-#                            TPM.
+#                            tools
+#   subvol-guard=off         do not start the guard (also without the
+#                            option)
+#
+# The packages subvol-guard-snapshots and subvol-guard-devices add the
+# option with a drop-in in /usr/lib/kernel/cmdline.d.  The command line
+# is measured, so changing it for one boot is noticed by the TPM.
 
-options=
+level=off
 for word in $(cat /proc/cmdline); do
     case "$word" in
-        subvol-guard.devices=1|subvol-guard.devices=yes) options="--root-devices" ;;
-        subvol-guard.devices=0|subvol-guard.devices=no) options= ;;
+        subvol-guard=*) level="${word#subvol-guard=}" ;;
     esac
 done
+
+case "$level" in
+    snapshots) options= ;;
+    devices) options="--root-devices" ;;
+    off)
+        echo "subvol-guard is off"
+        exit 0
+        ;;
+    *)
+        echo "subvol-guard: unknown level '$level', the guard is off"
+        exit 0
+        ;;
+esac
 
 # shellcheck disable=SC2086
 exec /usr/bin/subvol-guard --sysroot /sysroot --root --etc $options --pin /sys/fs/bpf/subvol-guard
