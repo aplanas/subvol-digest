@@ -85,9 +85,12 @@
       tools. The command line is measured: removing it for one boot is
       noticed by the TPM, and with Secure Boot and a UKI it cannot be
       edited. Tested on .212.
-- [ ] Kernel: lockdown in integrity mode, and
-      `bdev_allow_write_mounted=0` (protects the mounted file system
-      device, and still allows LUKS header changes: to be tested).
+- [x] Kernel: `lockdown=integrity` (automatic with Secure Boot) and
+      `bdev_allow_write_mounted=0`. Tested on .212: the kernel refuses
+      raw writes to the mounted file system device, LUKS header
+      changes still work, and the guard (with self-protection) works.
+      Do not use `lockdown=confidentiality`: it restricts reading
+      kernel memory from BPF, that the guard needs.
 
 ## SELinux relabel
 
