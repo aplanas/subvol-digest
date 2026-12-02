@@ -24,8 +24,6 @@
   - [ ] Refuse to write the digest when the snapshot has
         `etc/selinux/.autorelabel` (until the relabel is done in the
         transaction).
-  - [ ] kernel-install reads only `/etc/kernel/cmdline`: propose
-        `cmdline.d` upstream.
 
 ## /etc
 
