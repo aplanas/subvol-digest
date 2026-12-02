@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
-use libbpf_rs::{MapCore, MapFlags, RingBufferBuilder};
+use libbpf_rs::{MapCore, MapFlags, MapHandle, RingBufferBuilder};
 
 mod subvols;
 
@@ -64,6 +64,7 @@ struct Cli {
 const EVENT_SETFLAGS: u32 = 1;
 const EVENT_BLKOPEN: u32 = 2;
 const EVENT_WRITE: u32 = 3;
+const EVENT_GUARD: u32 = 4;
 const SUBVOL_RDONLY: u64 = 1 << 1;
 
 /// Event sent by the BPF programs (struct event in guard.bpf.c)
@@ -243,6 +244,15 @@ fn print_event(data: &[u8]) -> i32 {
                 event.subvol, event.pid
             );
         }
+        EVENT_GUARD => {
+            let what = match event.flags {
+                1 => "remove or rename the pinned links".to_string(),
+                2 => "unmount the bpffs of the pinned links".to_string(),
+                3 => format!("bpf command {}", event.dev),
+                _ => "change the guard".to_string(),
+            };
+            println!("{result}: {what} by {comm} ({})", event.pid);
+        }
         _ => {}
     }
     0
@@ -342,9 +352,36 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         );
     }
 
-    // Pinned links stay after the program ends
+    // Self-protection: the directory of the pinned links, and its bpffs,
+    // cannot be removed or unmounted
     if let Some(dir) = &cli.pin {
         fs::create_dir_all(dir)?;
+        let meta = fs::metadata(dir)?;
+        let dev = (libc::major(meta.dev()) << 20) | libc::minor(meta.dev());
+        let mut guard_dir = [0u8; 16];
+        guard_dir[..4].copy_from_slice(&dev.to_ne_bytes());
+        guard_dir[8..].copy_from_slice(&meta.ino().to_ne_bytes());
+        skel.maps
+            .guard_dirs
+            .update(&guard_dir, &[1], MapFlags::ANY)?;
+        skel.maps
+            .guard_fs
+            .update(&dev.to_ne_bytes(), &[1], MapFlags::ANY)?;
+    }
+
+    // Nothing can change the maps from userspace anymore
+    for map in [
+        &skel.maps.readonly_subvols,
+        &skel.maps.protected_subvols,
+        &skel.maps.protected_devs,
+        &skel.maps.guard_dirs,
+        &skel.maps.guard_fs,
+    ] {
+        MapHandle::try_from(map)?.freeze()?;
+    }
+
+    // Pinned links stay after the program ends
+    if let Some(dir) = &cli.pin {
         for prog in skel.object().progs_mut() {
             let mut link = prog.attach_lsm()?;
             let path = dir.join(prog.name());

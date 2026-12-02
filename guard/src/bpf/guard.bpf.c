@@ -9,6 +9,11 @@
 //   protected subvolume (open for writing, create, link, unlink,
 //   rename, attributes and extended attributes).  This protects the
 //   /etc of the older snapshots, that are writable subvolumes.
+// - Self-protection: refuse to remove the pinned links (unlink, rename
+//   or rmdir in their bpffs directory), to unmount that bpffs, to
+//   detach or replace a link, and to load programs that replace the
+//   functions of other programs (BPF_PROG_TYPE_EXT).  The maps are
+//   frozen by the loader, so they cannot change from userspace.
 //
 // The kernel types are declared here with only the fields we read.
 // CO-RE fixes their offsets for the running kernel, so the program does
@@ -27,10 +32,12 @@
 #define EPERM 1
 
 #define BTRFS_SUPER_MAGIC 0x9123683E
+#define BPF_FS_MAGIC 0xcafe4a11
 
 #define EVENT_SETFLAGS 1
 #define EVENT_BLKOPEN 2
 #define EVENT_WRITE 3
+#define EVENT_GUARD 4
 
 // Keep in sync with print_event in main.rs
 #define OP_OPEN 1
@@ -41,18 +48,29 @@
 #define OP_SETATTR 6
 #define OP_XATTR 7
 
+// Keep in sync with print_event in main.rs
+#define GUARD_PIN 1
+#define GUARD_UMOUNT 2
+#define GUARD_BPF_CMD 3
+
 typedef struct {
 	__u8 b[16];
 } uuid_t;
 
 struct super_block {
+	unsigned int s_dev;
 	unsigned long s_magic;
 	uuid_t s_uuid;	/* btrfs copies its fsid here */
+} __attribute__((preserve_access_index));
+
+struct vfsmount {
+	struct super_block *mnt_sb;
 } __attribute__((preserve_access_index));
 
 struct inode {
 	unsigned short i_mode;
 	unsigned int i_rdev;
+	unsigned long i_ino;
 	struct super_block *i_sb;
 } __attribute__((preserve_access_index));
 
@@ -123,6 +141,29 @@ struct {
 	__type(value, __u8);
 } protected_devs SEC(".maps");
 
+// The bpffs directory of the pinned links.  Keep in sync with
+// GuardDir in main.rs
+struct guard_dir {
+	__u32 dev;	/* kernel dev_t of the bpffs */
+	__u32 pad;
+	__u64 ino;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4);
+	__type(key, struct guard_dir);
+	__type(value, __u8);
+} guard_dirs SEC(".maps");
+
+// The bpffs of the pinned links, as kernel dev_t
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4);
+	__type(key, __u32);
+	__type(value, __u8);
+} guard_fs SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 1 << 16);
@@ -178,6 +219,26 @@ static int check_write(struct inode *inode, __u64 op)
 static int check_dentry(struct dentry *dentry, __u64 op)
 {
 	return check_write(BPF_CORE_READ(dentry, d_inode), op);
+}
+
+static int is_guard_dir(struct inode *inode)
+{
+	struct guard_dir key = {};
+
+	if (!inode)
+		return 0;
+	key.dev = BPF_CORE_READ(inode, i_sb, s_dev);
+	key.ino = BPF_CORE_READ(inode, i_ino);
+	return bpf_map_lookup_elem(&guard_dirs, &key) != NULL;
+}
+
+// Refuse to remove or rename the pinned links, or their directory
+static int check_pins(struct inode *dir, struct dentry *dentry)
+{
+	if (!is_guard_dir(dir) && !is_guard_dir(BPF_CORE_READ(dentry, d_inode)))
+		return 0;
+	send_event(EVENT_GUARD, 0, GUARD_PIN, 0, 1);
+	return -EPERM;
 }
 
 SEC("lsm/file_ioctl")
@@ -259,13 +320,19 @@ int BPF_PROG(guard_link, struct dentry *old_dentry, struct inode *dir, struct de
 SEC("lsm/inode_unlink")
 int BPF_PROG(guard_unlink, struct inode *dir, struct dentry *dentry, int ret)
 {
-	return ret ? ret : check_write(dir, OP_UNLINK);
+	if (ret)
+		return ret;
+	ret = check_write(dir, OP_UNLINK);
+	return ret ? ret : check_pins(dir, dentry);
 }
 
 SEC("lsm/inode_rmdir")
 int BPF_PROG(guard_rmdir, struct inode *dir, struct dentry *dentry, int ret)
 {
-	return ret ? ret : check_write(dir, OP_UNLINK);
+	if (ret)
+		return ret;
+	ret = check_write(dir, OP_UNLINK);
+	return ret ? ret : check_pins(dir, dentry);
 }
 
 SEC("lsm/inode_rename")
@@ -275,7 +342,11 @@ int BPF_PROG(guard_rename, struct inode *old_dir, struct dentry *old_dentry,
 	if (ret)
 		return ret;
 	ret = check_write(old_dir, OP_RENAME);
-	return ret ? ret : check_write(new_dir, OP_RENAME);
+	if (!ret)
+		ret = check_write(new_dir, OP_RENAME);
+	if (!ret)
+		ret = check_pins(old_dir, old_dentry);
+	return ret ? ret : check_pins(new_dir, new_dentry);
 }
 
 SEC("lsm/inode_setattr")
@@ -307,6 +378,45 @@ SEC("lsm/inode_remove_acl")
 int BPF_PROG(guard_remove_acl, void *idmap, struct dentry *dentry, const char *acl_name, int ret)
 {
 	return ret ? ret : check_dentry(dentry, OP_XATTR);
+}
+
+// Refuse to unmount the bpffs of the pinned links: it drops the links
+SEC("lsm/sb_umount")
+int BPF_PROG(guard_umount, struct vfsmount *mnt, int flags, int ret)
+{
+	struct super_block *sb;
+	__u32 dev;
+
+	if (ret)
+		return ret;
+	sb = BPF_CORE_READ(mnt, mnt_sb);
+	if (!sb || BPF_CORE_READ(sb, s_magic) != BPF_FS_MAGIC)
+		return 0;
+	dev = BPF_CORE_READ(sb, s_dev);
+	if (!bpf_map_lookup_elem(&guard_fs, &dev))
+		return 0;
+	send_event(EVENT_GUARD, 0, GUARD_UMOUNT, dev, 1);
+	return -EPERM;
+}
+
+// Refuse to detach or replace a link, and to load programs that replace
+// the functions of other programs
+SEC("lsm/bpf")
+int BPF_PROG(guard_bpf, int cmd, union bpf_attr *attr, unsigned int size, _Bool kernel, int ret)
+{
+	__u32 prog_type = 0;
+
+	if (ret)
+		return ret;
+	if (cmd == BPF_PROG_LOAD) {
+		bpf_probe_read_kernel(&prog_type, sizeof(prog_type), &attr->prog_type);
+		if (prog_type != BPF_PROG_TYPE_EXT)
+			return 0;
+	} else if (cmd != BPF_LINK_DETACH && cmd != BPF_LINK_UPDATE) {
+		return 0;
+	}
+	send_event(EVENT_GUARD, 0, GUARD_BPF_CMD, cmd, 1);
+	return -EPERM;
 }
 
 char LICENSE[] SEC("license") = "GPL";
