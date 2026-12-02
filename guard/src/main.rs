@@ -17,6 +17,8 @@ use clap::Parser;
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
 use libbpf_rs::{MapCore, MapFlags, RingBufferBuilder};
 
+mod subvols;
+
 mod skel {
     include!(concat!(env!("OUT_DIR"), "/guard.skel.rs"));
 }
@@ -43,6 +45,15 @@ struct Cli {
     /// Protect this block device
     #[arg(long, value_name = "PATH")]
     device: Vec<PathBuf>,
+
+    /// Root of the system to protect (/sysroot in the initrd)
+    #[arg(long, value_name = "DIR", default_value = "/")]
+    sysroot: PathBuf,
+
+    /// Pin the BPF links in this bpffs directory and exit.  The
+    /// protection stays after the program ends, also after switch-root
+    #[arg(long, value_name = "DIR")]
+    pin: Option<PathBuf>,
 }
 
 const EVENT_SETFLAGS: u32 = 1;
@@ -139,12 +150,13 @@ fn device_id(path: &Path) -> Result<u32, Box<dyn Error>> {
     Ok((major << 20) | minor)
 }
 
-/// Block device mounted on /, read from /proc/self/mountinfo.
-fn root_device() -> Result<PathBuf, Box<dyn Error>> {
+/// Block device mounted on `mount_point`, from /proc/self/mountinfo.
+fn mount_device(mount_point: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let mount_point = fs::canonicalize(mount_point)?;
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
     for line in mountinfo.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
-        if fields.get(4) != Some(&"/") {
+        if fields.get(4).map(Path::new) != Some(mount_point.as_path()) {
             continue;
         }
         // After the "-" separator: fstype, source
@@ -154,51 +166,11 @@ fn root_device() -> Result<PathBuf, Box<dyn Error>> {
             return Ok(fs::canonicalize(source)?);
         }
     }
-    Err("no mount on / in /proc/self/mountinfo".into())
-}
-
-/// Number of the booted snapshot: / is the subvolume
-/// @/.snapshots/<N>/snapshot (field 4 of /proc/self/mountinfo).
-fn booted_snapshot() -> Option<u32> {
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
-    for line in mountinfo.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.get(4) != Some(&"/") {
-            continue;
-        }
-        let root = fields.get(3)?;
-        let number = root.strip_suffix("/snapshot")?.rsplit('/').next()?;
-        return number.parse().ok();
-    }
-    None
-}
-
-/// Snapshots older than the booted one, as /.snapshots/<N>/snapshot.
-/// The newer snapshots are not protected: a transaction writes them.
-fn older_snapshots() -> Vec<PathBuf> {
-    let Some(booted) = booted_snapshot() else {
-        return Vec::new();
-    };
-    let mut snapshots = Vec::new();
-    if let Ok(entries) = fs::read_dir("/.snapshots") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(number) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue;
-            };
-            let path = entry.path().join("snapshot");
-            if number < booted && path.is_dir() {
-                snapshots.push(path);
-            }
-        }
-    }
-    snapshots.sort();
-    snapshots
-}
-
-/// True if `path` is the root directory of a btrfs subvolume.
-fn is_subvol_root(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.ino() == BTRFS_FIRST_FREE_OBJECTID)
+    Err(format!(
+        "no mount on {} in /proc/self/mountinfo",
+        mount_point.display()
+    )
+    .into())
 }
 
 /// The device and the devices under it (for example, the partition
@@ -273,25 +245,51 @@ fn print_event(data: &[u8]) -> i32 {
 
 fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     // Cannot become writable, and the files cannot change
-    let mut readonly = Vec::new();
+    let mut readonly: Vec<(SubvolKey, String)> = Vec::new();
     // The files cannot change
-    let mut protected = Vec::new();
+    let mut protected: Vec<(SubvolKey, String)> = Vec::new();
     let mut devices = Vec::new();
 
-    if cli.root {
-        readonly.push(PathBuf::from("/"));
-        protected.extend(older_snapshots());
-        devices.extend(device_stack(&root_device()?));
-    }
-    if cli.etc {
-        for snapshot in older_snapshots() {
-            let etc = snapshot.join("etc");
-            if is_subvol_root(&etc) {
-                protected.push(etc);
+    if cli.root || cli.etc {
+        let dir = File::open(&cli.sysroot)?;
+        let fsid = fsid(&cli.sysroot)?;
+        let booted_id = subvol_id(&cli.sysroot)?;
+        let paths = subvols::paths(dir.as_raw_fd())?;
+        let booted_path = paths.get(&booted_id).cloned().unwrap_or_default();
+        let booted = subvols::snapshot_number(&booted_path);
+        let key = |subvol| SubvolKey { fsid, subvol };
+
+        if cli.root {
+            readonly.push((key(booted_id), booted_path.clone()));
+            devices.extend(device_stack(&mount_device(&cli.sysroot)?));
+        }
+
+        // The snapshots older than the booted one, and their /etc.  The
+        // newer snapshots are not protected: a transaction writes them
+        let mut ids: Vec<&u64> = paths.keys().collect();
+        ids.sort();
+        match booted {
+            Some(booted) => {
+                for id in ids {
+                    let path = &paths[id];
+                    let (number, etc) = match path.strip_suffix("/etc") {
+                        Some(snapshot) => (subvols::snapshot_number(snapshot), true),
+                        None => (subvols::snapshot_number(path), false),
+                    };
+                    let older = number.is_some_and(|n| n < booted);
+                    if older && ((etc && cli.etc) || (!etc && cli.root)) {
+                        protected.push((key(*id), path.clone()));
+                    }
+                }
             }
+            None => eprintln!(
+                "warning: {booted_path} is not a snapshot, the older snapshots are not protected"
+            ),
         }
     }
-    readonly.extend(cli.subvol.iter().cloned());
+    for path in &cli.subvol {
+        readonly.push((subvol_key(path)?, path.display().to_string()));
+    }
     devices.extend(cli.device.iter().cloned());
 
     if readonly.is_empty() && protected.is_empty() && devices.is_empty() {
@@ -301,8 +299,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     let mut object = MaybeUninit::uninit();
     let skel = GuardSkelBuilder::default().open(&mut object)?.load()?;
 
-    for path in &readonly {
-        let key = subvol_key(path)?;
+    for (key, label) in &readonly {
         skel.maps
             .readonly_subvols
             .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
@@ -310,22 +307,19 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             .protected_subvols
             .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
         println!(
-            "keep read-only subvolume {} of {} ({})",
+            "keep read-only subvolume {} of {} ({label})",
             key.subvol,
-            key.fsid_string(),
-            path.display()
+            key.fsid_string()
         );
     }
-    for path in &protected {
-        let key = subvol_key(path)?;
+    for (key, label) in &protected {
         skel.maps
             .protected_subvols
             .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
         println!(
-            "protect files of subvolume {} of {} ({})",
+            "protect files of subvolume {} of {} ({label})",
             key.subvol,
-            key.fsid_string(),
-            path.display()
+            key.fsid_string()
         );
     }
     for path in &devices {
@@ -339,6 +333,18 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             dev & 0xfffff,
             path.display()
         );
+    }
+
+    // Pinned links stay after the program ends
+    if let Some(dir) = &cli.pin {
+        fs::create_dir_all(dir)?;
+        for prog in skel.object().progs_mut() {
+            let mut link = prog.attach_lsm()?;
+            let path = dir.join(prog.name());
+            link.pin(&path)?;
+            println!("pinned {}", path.display());
+        }
+        return Ok(());
     }
 
     let mut skel = skel;
