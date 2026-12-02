@@ -76,8 +76,11 @@
         link, and load `BPF_PROG_TYPE_EXT` programs. A new version
         takes effect only after a reboot. Tested on .212,
   - [ ] extend the events into the NvPCR.
-- [ ] Check the digest of the base snapshot when a transaction starts.
-      Refuse to continue if it is not the booted value.
+- [x] Check the digest of the base snapshot when a transaction starts
+      (snapper plugin, `create-snapshot-post`). The expected digest of
+      the booted snapshot comes from `/proc/cmdline`, the one of another
+      snapshot from its drop-in. A modified base stops the transaction.
+      Any failure of the check stops it too. Tested on .212.
 - [x] Device protection is optional (strict mode): the kernel command
       line `subvol-guard.devices=1` (for example a drop-in in
       `/etc/kernel/cmdline.d/`) adds `--root-devices`. It refuses LUKS
