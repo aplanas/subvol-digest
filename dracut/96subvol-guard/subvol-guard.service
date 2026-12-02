@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Protect the snapshots with subvol-guard
+Documentation=https://github.com/aplanas/subvol-digest
+DefaultDependencies=no
+Requires=sysroot.mount
+# After the SELinux relabel and the /etc merge, that change the snapshot
+After=sysroot.mount dracut-pre-pivot.service transactional-update-sync-etc-state.service
+Before=initrd-cleanup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The pinned BPF links stay after switch-root (systemd moves /sys)
+ExecStart=/usr/bin/subvol-guard --sysroot /sysroot --root --etc --pin /sys/fs/bpf/subvol-guard
