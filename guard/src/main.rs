@@ -63,6 +63,46 @@ struct Event {
     comm: [u8; 16],
 }
 
+/// Key of the subvolume maps (struct subvol_key in guard.bpf.c).
+/// Subvolume ids are unique only inside one btrfs file system, so the
+/// key has the fsid of the file system too.
+struct SubvolKey {
+    fsid: [u8; 16],
+    subvol: u64,
+}
+
+impl SubvolKey {
+    /// Bytes as the BPF map expects them: fsid, subvol
+    fn to_bytes(&self) -> [u8; 24] {
+        let mut bytes = [0u8; 24];
+        bytes[..16].copy_from_slice(&self.fsid);
+        bytes[16..].copy_from_slice(&self.subvol.to_ne_bytes());
+        bytes
+    }
+
+    fn fsid_string(&self) -> String {
+        self.fsid.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// _IOR(BTRFS_IOCTL_MAGIC, 31, struct btrfs_ioctl_fs_info_args)
+const BTRFS_IOC_FS_INFO: libc::c_ulong = 0x8400_941F;
+
+/// fsid of the btrfs file system that contains `path`.  The kernel
+/// copies it to the super block (s_uuid), where the BPF programs read
+/// it.
+fn fsid(path: &Path) -> Result<[u8; 16], Box<dyn Error>> {
+    let dir = File::open(path)?;
+    let mut args = [0u8; 1024];
+    let ret = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_FS_INFO, args.as_mut_ptr()) };
+    if ret < 0 {
+        return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()).into());
+    }
+    let mut fsid = [0u8; 16];
+    fsid.copy_from_slice(&args[16..32]);
+    Ok(fsid)
+}
+
 /// _IOWR(BTRFS_IOCTL_MAGIC, 18, struct btrfs_ioctl_ino_lookup_args)
 const BTRFS_IOC_INO_LOOKUP: libc::c_ulong = 0xD000_9412;
 const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
@@ -77,6 +117,14 @@ fn subvol_id(path: &Path) -> Result<u64, Box<dyn Error>> {
         return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()).into());
     }
     Ok(args[0])
+}
+
+/// Map key of the subvolume whose root directory is `path`.
+fn subvol_key(path: &Path) -> Result<SubvolKey, Box<dyn Error>> {
+    Ok(SubvolKey {
+        fsid: fsid(path)?,
+        subvol: subvol_id(path)?,
+    })
 }
 
 /// Kernel dev_t of a block device.
@@ -254,21 +302,31 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     let skel = GuardSkelBuilder::default().open(&mut object)?.load()?;
 
     for path in &readonly {
-        let id = subvol_id(path)?;
+        let key = subvol_key(path)?;
         skel.maps
             .readonly_subvols
-            .update(&id.to_ne_bytes(), &[1], MapFlags::ANY)?;
+            .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
         skel.maps
             .protected_subvols
-            .update(&id.to_ne_bytes(), &[1], MapFlags::ANY)?;
-        println!("keep read-only subvolume {id} ({})", path.display());
+            .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
+        println!(
+            "keep read-only subvolume {} of {} ({})",
+            key.subvol,
+            key.fsid_string(),
+            path.display()
+        );
     }
     for path in &protected {
-        let id = subvol_id(path)?;
+        let key = subvol_key(path)?;
         skel.maps
             .protected_subvols
-            .update(&id.to_ne_bytes(), &[1], MapFlags::ANY)?;
-        println!("protect files of subvolume {id} ({})", path.display());
+            .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
+        println!(
+            "protect files of subvolume {} of {} ({})",
+            key.subvol,
+            key.fsid_string(),
+            path.display()
+        );
     }
     for path in &devices {
         let dev = device_id(path)?;

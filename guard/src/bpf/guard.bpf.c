@@ -41,8 +41,13 @@
 #define OP_SETATTR 6
 #define OP_XATTR 7
 
+typedef struct {
+	__u8 b[16];
+} uuid_t;
+
 struct super_block {
 	unsigned long s_magic;
+	uuid_t s_uuid;	/* btrfs copies its fsid here */
 } __attribute__((preserve_access_index));
 
 struct inode {
@@ -73,6 +78,14 @@ struct btrfs_inode {
 	struct inode vfs_inode;
 } __attribute__((preserve_access_index));
 
+// A subvolume of a file system: subvolume ids are unique only inside
+// one btrfs file system, so the key has the fsid of the file system
+// too.  Keep in sync with SubvolKey in main.rs
+struct subvol_key {
+	__u8 fsid[16];
+	__u64 subvol;
+};
+
 // Keep in sync with Event in main.rs
 struct event {
 	__u32 kind;
@@ -88,7 +101,7 @@ struct event {
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1024);
-	__type(key, __u64);
+	__type(key, struct subvol_key);
 	__type(value, __u8);
 } readonly_subvols SEC(".maps");
 
@@ -98,7 +111,7 @@ struct {
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1024);
-	__type(key, __u64);
+	__type(key, struct subvol_key);
 	__type(value, __u8);
 } protected_subvols SEC(".maps");
 
@@ -132,25 +145,33 @@ static void send_event(__u32 kind, __u64 subvol, __u64 flags, __u32 dev, __u32 d
 	bpf_ringbuf_submit(e, 0);
 }
 
-// Subvolume of a btrfs inode, or 0 for an inode of another file system
-static __u64 btrfs_subvol(struct inode *inode)
+// File system and subvolume of a btrfs inode.  Returns 0 for an inode
+// of another file system
+static int btrfs_subvol(struct inode *inode, struct subvol_key *key)
 {
+	struct super_block *sb;
 	struct btrfs_inode *bi;
 
-	if (!inode || BPF_CORE_READ(inode, i_sb, s_magic) != BTRFS_SUPER_MAGIC)
+	if (!inode)
+		return 0;
+	sb = BPF_CORE_READ(inode, i_sb);
+	if (!sb || BPF_CORE_READ(sb, s_magic) != BTRFS_SUPER_MAGIC)
+		return 0;
+	if (bpf_core_read(key->fsid, sizeof(key->fsid), &sb->s_uuid))
 		return 0;
 	bi = (void *)inode - bpf_core_field_offset(struct btrfs_inode, vfs_inode);
-	return BPF_CORE_READ(bi, root, root_key.objectid);
+	key->subvol = BPF_CORE_READ(bi, root, root_key.objectid);
+	return 1;
 }
 
 // Refuse a change of a file of a protected subvolume
 static int check_write(struct inode *inode, __u64 op)
 {
-	__u64 subvol = btrfs_subvol(inode);
+	struct subvol_key key;
 
-	if (!subvol || !bpf_map_lookup_elem(&protected_subvols, &subvol))
+	if (!btrfs_subvol(inode, &key) || !bpf_map_lookup_elem(&protected_subvols, &key))
 		return 0;
-	send_event(EVENT_WRITE, subvol, op, 0, 1);
+	send_event(EVENT_WRITE, key.subvol, op, 0, 1);
 	return -EPERM;
 }
 
@@ -162,22 +183,21 @@ static int check_dentry(struct dentry *dentry, __u64 op)
 SEC("lsm/file_ioctl")
 int BPF_PROG(guard_ioctl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
 {
+	struct subvol_key key;
 	__u64 flags = 0;
-	__u64 subvol;
 	__u32 denied = 0;
 
 	if (ret != 0 || cmd != BTRFS_IOC_SUBVOL_SETFLAGS)
 		return ret;
 
-	subvol = btrfs_subvol(file->f_inode);
-	if (!subvol)
+	if (!btrfs_subvol(file->f_inode, &key))
 		return 0;
 	bpf_probe_read_user(&flags, sizeof(flags), (void *)arg);
 
-	if (!(flags & BTRFS_SUBVOL_RDONLY) && bpf_map_lookup_elem(&readonly_subvols, &subvol))
+	if (!(flags & BTRFS_SUBVOL_RDONLY) && bpf_map_lookup_elem(&readonly_subvols, &key))
 		denied = 1;
 
-	send_event(EVENT_SETFLAGS, subvol, flags, 0, denied);
+	send_event(EVENT_SETFLAGS, key.subvol, flags, 0, denied);
 	return denied ? -EPERM : 0;
 }
 
