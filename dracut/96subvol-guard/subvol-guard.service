@@ -12,4 +12,4 @@ Before=initrd-cleanup.service
 Type=oneshot
 RemainAfterExit=yes
 # The pinned BPF links stay after switch-root (systemd moves /sys)
-ExecStart=/usr/bin/subvol-guard --sysroot /sysroot --root --etc --pin /sys/fs/bpf/subvol-guard
+ExecStart=/usr/lib/subvol-guard/start

@@ -16,6 +16,7 @@ depends() {
 # called by dracut
 install() {
     inst_binary subvol-guard
+    inst_simple "$moddir/subvol-guard.sh" /usr/lib/subvol-guard/start
     inst_simple "$moddir/subvol-guard.service" "$systemdsystemunitdir/subvol-guard.service"
     $SYSTEMCTL -q --root "$initdir" add-wants initrd.target subvol-guard.service
 }
