@@ -80,26 +80,35 @@ initrd and runs `setfiles` when `/etc/selinux/.autorelabel` exists.
 updates the policy. This changes the snapshot after the transaction
 and after its digest.
 
-Solution, tested on .220:
+Solution: relabel the root of the new snapshot inside the transaction,
+before it is read-only. The running kernel may not know the new types
+yet, so `setfiles` runs in `setfiles_mac_t` (`mac_admin`) and checks
+the labels against the new policy of the snapshot (`-c`). Then the
+marker `/etc/selinux/.autorelabel-root-done` tells the initrd to
+relabel only the other file systems (`/var`, `/etc`).
 
-1. In the transaction, label the new snapshot with the new policy:
+Two versions, tested on .212 (a `selinux-policy-targeted` update, then
+two boots with the same digest):
 
-   ```bash
-   runcon -t setfiles_mac_t setfiles -c <new policy> -r <snapshot> \
-       <new file_contexts> <snapshot>
-   ```
+| Version | Branches |
+|---|---|
+| In tukit (`finalize`, C++) | transactional-update `fix_selinux` + microos-tools `fix_selinux` |
+| tukit plugin in microos-tools | microos-tools `fix_selinux_plugin` |
 
-   `setfiles_mac_t` has `mac_admin`, so the kernel stores contexts
-   that the running policy does not know yet. Plain `setfiles` fails
-   with "Invalid argument".
-2. Remove `.autorelabel`, so the initrd does not relabel.
-3. The initrd must not change a snapshot that has a digest.
+The marker is the same in both, so the initrd change is the same.
+
+Notes:
+
+- rpm scriptlets cannot do this: `rpm_script_t` cannot enter
+  `setfiles_mac_t`.
+- `/var` is still relabeled at boot: it is shared with the running
+  system, and it is not part of the digest.
 
 Open points:
 
-- [ ] Check that the domain of tukit can enter `setfiles_mac_t`.
+- [ ] Present both versions to the transactional-update and MicroOS
+      maintainers.
 - [ ] First boot of an image: set the labels when KIWI builds it.
-- [ ] Present it to the SELinux or MicroOS maintainers.
 
 ## Without FDE
 
