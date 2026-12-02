@@ -152,6 +152,7 @@ Options:
 | `--allow-uncovered` | Accept files without checksums (`nodatasum`, `nodatacow`). |
 | `--window <KiB>`    | How much checksum data to read ahead. Default: 1024.       |
 | `-v`, `--verbose`   | Print statistics.                                          |
+| `--exclude <DIR>`   | Leave a directory, and everything in it, out of the digest. The path is relative to the root of the subvolume. |
 
 The tool exits with an error when:
 

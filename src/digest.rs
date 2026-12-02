@@ -9,6 +9,7 @@
 //! content, and btrfs itself rejects any read whose data does not match
 //! those checksums.
 
+use std::collections::HashSet;
 use std::io;
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
@@ -220,11 +221,18 @@ struct Walker {
     stats: Stats,
     inode: u64,
     inode_flags: u64,
+    // Inodes left out of the digest (--exclude)
+    excluded: HashSet<u64>,
 }
 
 impl Walker {
     fn item(&mut self, item: &Item) -> io::Result<()> {
         self.stats.items += 1;
+        // Every item of an excluded inode: its inode item, references,
+        // extended attributes, extents, and its own directory entries
+        if self.excluded.contains(&item.key.objectid) {
+            return Ok(());
+        }
         match item.key.ty {
             btrfs::INODE_ITEM_KEY => self.inode_item(item),
             btrfs::INODE_REF_KEY => self.inode_ref(item),
@@ -308,8 +316,8 @@ impl Walker {
         // Several entries can share an item when their name hashes
         // collide.  Everything but the transid is significant: the
         // location decides which inode (or subvolume) a lookup reaches.
-        self.stream.key(b'D', &item.key);
         let d = item.data;
+        let mut entries = Vec::new();
         let mut pos = 0;
         while pos < d.len() {
             if pos + DIR_ITEM_SIZE > d.len() {
@@ -317,7 +325,28 @@ impl Walker {
             }
             let data_len = le_u16(d, pos + 25) as usize;
             let name_len = le_u16(d, pos + 27) as usize;
-            let payload = d.get(pos + DIR_ITEM_SIZE..pos + DIR_ITEM_SIZE + name_len + data_len).ok_or_else(|| truncated(&item.key))?;
+            let end = pos + DIR_ITEM_SIZE + name_len + data_len;
+            if end > d.len() {
+                return Err(truncated(&item.key));
+            }
+            // An entry of an excluded inode is left out too
+            let location = le_u64(d, pos);
+            let to_inode = u32::from(d[pos + 8]) == btrfs::INODE_ITEM_KEY;
+            if !(to_inode && self.excluded.contains(&location)) {
+                entries.push((pos, name_len));
+            }
+            pos = end;
+        }
+        // Nothing left: leave out the item, so the digest does not
+        // depend on the excluded directory
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        self.stream.key(b'D', &item.key);
+        for (pos, name_len) in entries {
+            let data_len = le_u16(d, pos + 25) as usize;
+            let payload = &d[pos + DIR_ITEM_SIZE..pos + DIR_ITEM_SIZE + name_len + data_len];
             let s = &mut self.stream;
             s.u64(le_u64(d, pos)); // location objectid
             s.u8(d[pos + 8]); // location type
@@ -325,7 +354,6 @@ impl Walker {
             s.u8(d[pos + 29]); // file type
             s.bytes(&payload[..name_len]);
             s.bytes(&payload[name_len..]); // xattr value
-            pos += DIR_ITEM_SIZE + name_len + data_len;
         }
         Ok(())
     }
@@ -403,7 +431,14 @@ impl Walker {
 }
 
 /// `window` is how many bytes of disk each checksum search reads ahead.
-pub fn digest(fd: RawFd, info: &FsInfo, tree_id: u64, window: u64) -> io::Result<([u8; 32], Stats)> {
+/// The inodes in `excluded` are left out of the digest.
+pub fn digest(
+    fd: RawFd,
+    info: &FsInfo,
+    tree_id: u64,
+    window: u64,
+    excluded: HashSet<u64>,
+) -> io::Result<([u8; 32], Stats)> {
     let mut walker = Walker {
         stream: Stream::new(),
         csums: CsumReader::new(fd, info, window),
@@ -411,6 +446,7 @@ pub fn digest(fd: RawFd, info: &FsInfo, tree_id: u64, window: u64) -> io::Result
         stats: Stats::default(),
         inode: 0,
         inode_flags: 0,
+        excluded,
     };
     walker.stream.bytes(FORMAT);
     walker.stream.u16(info.csum_type);

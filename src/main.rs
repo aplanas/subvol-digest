@@ -1,10 +1,11 @@
 mod btrfs;
 mod digest;
 
-use std::fs::File;
+use std::collections::HashSet;
+use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -33,6 +34,28 @@ struct Cli {
     /// Print statistics to stderr
     #[arg(short, long)]
     verbose: bool,
+
+    /// Leave this directory, and everything in it, out of the digest.
+    /// The path is relative to the root of the subvolume.  A directory
+    /// that does not exist is ignored
+    #[arg(long, value_name = "DIR")]
+    exclude: Vec<PathBuf>,
+}
+
+/// Inode numbers of `dir` and everything in it, in the same subvolume.
+/// A nested subvolume has another device number, and is not followed.
+fn subtree_inodes(dir: &Path, dev: u64, inodes: &mut HashSet<u64>) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.dev() != dev {
+        return Ok(());
+    }
+    inodes.insert(meta.ino());
+    if meta.is_dir() {
+        for entry in fs::read_dir(dir)? {
+            subtree_inodes(&entry?.path(), dev, inodes)?;
+        }
+    }
+    Ok(())
 }
 
 fn run(cli: &Cli) -> Result<bool, String> {
@@ -59,8 +82,17 @@ fn run(cli: &Cli) -> Result<bool, String> {
         eprintln!("warning: subvolume is not read-only, the digest is only valid while it is not modified");
     }
 
+    let mut excluded = HashSet::new();
+    let dev = dir.metadata().map_err(fail)?.dev();
+    for path in &cli.exclude {
+        let full = cli.path.join(path);
+        if full.exists() {
+            subtree_inodes(&full, dev, &mut excluded).map_err(|e| format!("{}: {e}", full.display()))?;
+        }
+    }
+
     let start = Instant::now();
-    let (hash, stats) = digest::digest(fd, &info, tree_id, cli.window * 1024).map_err(fail)?;
+    let (hash, stats) = digest::digest(fd, &info, tree_id, cli.window * 1024, excluded).map_err(fail)?;
     let elapsed = start.elapsed();
 
     if cli.verbose {
