@@ -35,13 +35,15 @@
       boot (no enforcement), before the first boot merge. The last
       record of a snapshot is the state of its `/etc` when it stopped
       being the booted one.
-- [ ] New `/etc` (not booted yet): check it in the initrd before the
-      first boot merge (`transactional-update-sync-etc-state`, it runs
-      in the initrd at the same time as the root check). The expected
-      value can go in the same drop-in if the `/etc` digest leaves out
-      the whole `etc/kernel/cmdline.d` directory (everything in it
-      reaches the boot entry, which is measured). Needs an option in
-      subvol-digest to exclude a directory.
+- [x] New `/etc` (not booted yet): recorded, not enforced. The plugin
+      writes `subvol.digest.etc` (`--exclude kernel/cmdline.d`) in the
+      drop-in, and the initrd measures `/etc` on the first boot, before
+      the merge, and logs both values. Tested on .212.
+- [ ] Enforce the new `/etc` on the first boot. NvPCRs are cleared on
+      each boot (`TPMA_NV_CLEAR_STCLEAR`), so "has this snapshot booted"
+      needs a persistent NV index, a log on disk to replay, and an
+      extend allowed only in the initrd (so root cannot fake it). Find
+      an alternative first.
 - [x] Initrd service (`dracut/95subvol-digest`): compute the digest of
       `/sysroot` before switch-root. If it is not the value of
       `subvol.digest=`, stop the boot. Tested on .104.

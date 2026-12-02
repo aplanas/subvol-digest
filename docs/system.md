@@ -80,11 +80,16 @@ digest in this file, in the `/etc` of the snapshot:
 /etc/kernel/cmdline.d/90-subvol-digest.conf
 ```
 
-The file has one line, for example:
+The file has two lines, for example:
 
 ```
-subvol.digest=c5ed982fa481...
+subvol.digest=7a55911ae486...
+subvol.digest.etc=d831415f2892...
 ```
+
+`subvol.digest` is the digest of the snapshot. `subvol.digest.etc` is
+the digest of the `/etc` of the transaction. It leaves out
+`/etc/kernel/cmdline.d`, where this file is.
 
 Each snapshot has its own file. A rollback keeps it.
 
@@ -98,6 +103,12 @@ seconds, and powers off.
 
 The initrd also measures the digest of the snapshot, and of its `/etc`,
 into the TPM. This is a record for remote attestation.
+
+On the first boot of a snapshot, the initrd measures `/etc` before the
+`/etc` of the parent is merged. So the value can be compared with
+`subvol.digest.etc`. The initrd logs both values, but it does not stop
+the boot: `/etc` changes after the first boot, and the initrd cannot
+know for sure that this is the first boot.
 
 ### After the boot: the guard
 
@@ -257,6 +268,9 @@ recover:
 
 - The `/etc` of the booted snapshot is not protected, because the
   running system writes it. The initrd measures it into the TPM.
+- The `/etc` of a new snapshot is only recorded, not checked: the
+  initrd cannot know for sure that a boot is the first boot of a
+  snapshot.
 - The SELinux policy of the snapper plugin must be in the base policy
   of the distribution. Until then, load it by hand on test systems:
   `semodule -i subvol_digest.pp`.
