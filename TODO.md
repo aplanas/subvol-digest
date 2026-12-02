@@ -75,8 +75,16 @@
   - [ ] extend the events into the NvPCR.
 - [ ] Check the digest of the base snapshot when a transaction starts.
       Refuse to continue if it is not the booted value.
+- [x] Device protection is optional (strict mode): the kernel command
+      line `subvol-guard.devices=1` (for example a drop-in in
+      `/etc/kernel/cmdline.d/`) adds `--root-devices`. It refuses LUKS
+      header changes (`sdbootutil enroll`), resize and encryption
+      tools. The command line is measured: removing it for one boot is
+      noticed by the TPM, and with Secure Boot and a UKI it cannot be
+      edited. Tested on .212.
 - [ ] Kernel: lockdown in integrity mode, and
-      `bdev_allow_write_mounted=0`.
+      `bdev_allow_write_mounted=0` (protects the mounted file system
+      device, and still allows LUKS header changes: to be tested).
 
 ## SELinux relabel
 
