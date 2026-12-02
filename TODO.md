@@ -71,7 +71,10 @@
   - [x] load it from the initrd, before switch-root
         (`dracut/96subvol-guard`, `--sysroot`, `--pin`): the pinned
         links stay after switch-root, with no process. Tested on .212,
-  - [ ] protect itself: refuse to detach its links or change its maps,
+  - [x] protect itself: the maps are frozen, and it refuses to remove
+        or rename its pins, unmount their bpffs, detach or replace a
+        link, and load `BPF_PROG_TYPE_EXT` programs. A new version
+        takes effect only after a reboot. Tested on .212,
   - [ ] extend the events into the NvPCR.
 - [ ] Check the digest of the base snapshot when a transaction starts.
       Refuse to continue if it is not the booted value.
