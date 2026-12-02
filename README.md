@@ -33,6 +33,12 @@ The tool does not read the file data. It trusts the btrfs checksums:
 
 This is why the tool is fast.
 
+## On a system
+
+To protect the snapshots of a transactional system (for example
+openSUSE MicroOS) with a check at boot and a guard at runtime, see
+[docs/system.md](docs/system.md).
+
 ## Requirements
 
 - The filesystem must use a strong checksum: `sha256` or `blake2`.
