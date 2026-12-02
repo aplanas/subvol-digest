@@ -3,7 +3,8 @@
 #
 # Compute the digest of the root subvolume, extend it into the NvPCR
 # "subvol", and compare it with subvol.digest= from the kernel command
-# line.  Without subvol.digest= it only measures.
+# line.  Without subvol.digest= it only measures.  It also measures the
+# /etc of the snapshot.
 #
 # On failure it shows a message and exits with an error, and the unit
 # powers off the machine (FailureAction=poweroff).
@@ -49,6 +50,19 @@ echo "Root subvolume digest: $digest"
 
 if ! /usr/lib/systemd/systemd-pcrextend --graceful --nvpcr=subvol "subvol-digest:$digest"; then
     echo "Cannot extend the NvPCR subvol"
+fi
+
+# Measure the /etc of the snapshot too (only measure: /etc is writable).
+# On the first boot it runs before the /etc of the parent is merged, so
+# it records the /etc of the transaction.  On the next boots it records
+# the /etc as it was at the last shutdown.  The last record of a snapshot
+# is the state of its /etc when it stopped being the booted one.
+# shellcheck disable=SC2086
+if etc_digest="$(subvol-digest $options /sysroot/etc 2>/dev/null)"; then
+    echo "/etc digest: $etc_digest"
+    if ! /usr/lib/systemd/systemd-pcrextend --graceful --nvpcr=subvol "subvol-digest-etc:$etc_digest"; then
+        echo "Cannot extend the NvPCR subvol"
+    fi
 fi
 
 if [ -n "$expected" ] && [ "$expected" != "$digest" ]; then

@@ -6,6 +6,8 @@ DefaultDependencies=no
 Requires=sysroot.mount
 After=sysroot.mount systemd-tpm2-setup-early.service
 Before=initrd.target initrd-switch-root.target
+# Measure the /etc of a new snapshot before the /etc of the parent is merged
+Before=transactional-update-sync-etc-state.service
 FailureAction=poweroff
 
 [Service]
