@@ -57,6 +57,7 @@
 - [ ] Pick a better event type than the default `phase`.
 - [ ] Build the UKIs in OBS with the subvol-digest package, so the
       initrd has `subvol.nvpcr` and the check.
+- [x] Documentation: `docs/system.md`.
 
 ## Runtime protection
 
@@ -81,9 +82,15 @@
       the booted snapshot comes from `/proc/cmdline`, the one of another
       snapshot from its drop-in. A modified base stops the transaction.
       Any failure of the check stops it too. Tested on .212.
-- [x] Device protection is optional (strict mode): the kernel command
-      line `subvol-guard.devices=1` (for example a drop-in in
-      `/etc/kernel/cmdline.d/`) adds `--root-devices`. It refuses LUKS
+- [x] Guard levels in the kernel command line: `subvol-guard=snapshots`,
+      `devices` or `off` (none: off). The packages
+      `subvol-guard-snapshots` and `subvol-guard-devices` add the
+      option with a drop-in in `/usr/lib/kernel/cmdline.d/`; a file
+      with the same name in `/etc` replaces it. `devices` protects all
+      the devices of the root btrfs (btrfs RAID too) and the devices
+      under them (LUKS, LVM, MD RAID). Tested on .212.
+- [x] Device protection is optional (strict mode): `devices` adds
+      `--root-devices`. It refuses LUKS
       header changes (`sdbootutil enroll`), resize and encryption
       tools. The command line is measured: removing it for one boot is
       noticed by the TPM, and with Secure Boot and a UKI it cannot be
