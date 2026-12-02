@@ -29,10 +29,15 @@ use skel::GuardSkelBuilder;
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
-    /// Protect the subvolume mounted on /, the older snapshots, and the
-    /// block devices under /
+    /// Protect the booted snapshot and the older snapshots
     #[arg(long)]
     root: bool,
+
+    /// Protect the block devices under the root file system: the device
+    /// of the file system and the devices under it (for example the
+    /// partition under dm-crypt).  This refuses LUKS header changes too
+    #[arg(long)]
+    root_devices: bool,
 
     /// Protect the /etc of the snapshots older than the booted one
     #[arg(long)]
@@ -261,7 +266,6 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
 
         if cli.root {
             readonly.push((key(booted_id), booted_path.clone()));
-            devices.extend(device_stack(&mount_device(&cli.sysroot)?));
         }
 
         // The snapshots older than the booted one, and their /etc.  The
@@ -286,6 +290,9 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
                 "warning: {booted_path} is not a snapshot, the older snapshots are not protected"
             ),
         }
+    }
+    if cli.root_devices {
+        devices.extend(device_stack(&mount_device(&cli.sysroot)?));
     }
     for path in &cli.subvol {
         readonly.push((subvol_key(path)?, path.display().to_string()));
