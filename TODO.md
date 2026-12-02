@@ -12,8 +12,15 @@
     copy of the `/etc` of its parent, with the drop-in of the parent:
     replace it when the snapshot becomes read-only, remove it when it
     becomes writable again. A rollback keeps it.
-  - [ ] SELinux policy module for the plugin (snapper plugins are
-        confined, each one has its own type).
+  - [x] SELinux policy for the plugin (`selinux/`), tested in
+        enforcing mode.
+  - [ ] Get it into the openSUSE selinux-policy, next to the
+        sdbootutil plugin (local branch `snapper-subvol-digest-plugin`
+        in `../selinux-policy`). It must be in the base policy: a
+        module installed by the package in a transaction is not loaded
+        in the running kernel, so rpm cannot label the plugin, and the
+        relabel on the next boot changes the snapshot after its digest.
+        Until then, load it by hand on test systems (`semodule -i`).
   - [ ] Refuse to write the digest when the snapshot has
         `etc/selinux/.autorelabel` (until the relabel is done in the
         transaction).
