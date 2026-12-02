@@ -33,9 +33,10 @@ struct Cli {
     #[arg(long)]
     root: bool,
 
-    /// Protect the block devices under the root file system: the device
-    /// of the file system and the devices under it (for example the
-    /// partition under dm-crypt).  This refuses LUKS header changes too
+    /// Protect the block devices under the root file system: all the
+    /// devices of the file system (btrfs RAID too), and the devices
+    /// under them (for example dm-crypt, LVM or MD RAID).  This refuses
+    /// LUKS header changes too
     #[arg(long)]
     root_devices: bool,
 
@@ -195,6 +196,45 @@ fn device_stack(device: &Path) -> Vec<PathBuf> {
     devices
 }
 
+/// All the block devices of the btrfs file system mounted on
+/// `mount_point`, and the devices under them.  A btrfs file system can
+/// have more devices (btrfs RAID), and /proc/self/mountinfo shows only
+/// one of them.  The list is in /sys/fs/btrfs/<fsid>/devices.
+fn root_devices(mount_point: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let mut members = Vec::new();
+    let f = fsid(mount_point)?;
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        hex(&f[0..4]),
+        hex(&f[4..6]),
+        hex(&f[6..8]),
+        hex(&f[8..10]),
+        hex(&f[10..16])
+    );
+    if let Ok(entries) = fs::read_dir(Path::new("/sys/fs/btrfs").join(uuid).join("devices")) {
+        for entry in entries.flatten() {
+            members.push(Path::new("/dev").join(entry.file_name()));
+        }
+    }
+    if members.is_empty() {
+        members.push(mount_device(mount_point)?);
+    }
+
+    let mut devices = Vec::new();
+    for member in members {
+        for device in device_stack(&member) {
+            if !devices.contains(&device) {
+                devices.push(device);
+            }
+        }
+    }
+    Ok(devices)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn print_event(data: &[u8]) -> i32 {
     if data.len() < size_of::<Event>() {
         return 0;
@@ -302,7 +342,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         }
     }
     if cli.root_devices {
-        devices.extend(device_stack(&mount_device(&cli.sysroot)?));
+        devices.extend(root_devices(&cli.sysroot)?);
     }
     for path in &cli.subvol {
         readonly.push((subvol_key(path)?, path.display().to_string()));
