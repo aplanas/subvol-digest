@@ -11,9 +11,13 @@
 #
 # The drop-in belongs to one snapshot only:
 #
-# - create-snapshot-post: the new /etc is a copy of the /etc of the
-#   parent (made by the 50-etc plugin, so this plugin runs after it),
-#   with the drop-in of the parent.  Remove it.
+# - create-snapshot-post: check that the parent snapshot (the base of
+#   the transaction) was not modified, so a change is not carried into
+#   the new snapshot.  The expected digest of the booted snapshot comes
+#   from the kernel command line, the one of another snapshot from its
+#   drop-in.  Then remove the drop-in of the parent: the new /etc is a
+#   copy of the /etc of the parent (made by the 50-etc plugin, so this
+#   plugin runs after it).
 # - set-read-only-post, read-only: the snapshot is sealed.  Write its
 #   digest.  This runs before set-default-snapshot-post, where
 #   sdbootutil writes the boot entries.
@@ -52,14 +56,57 @@ fail() {
     exit 1
 }
 
-if [ "$event" = create-snapshot-post ] || [ "$(btrfs property get "$snapshot" ro)" != "ro=true" ]; then
+OPTIONS=
+# shellcheck source=/dev/null
+[ ! -e "$CONFIG" ] || . "$CONFIG"
+
+# Number of a snapshot from its path ".../.snapshots/<N>/snapshot"
+snapshot_number() {
+    echo "$1" | sed -n 's|.*\.snapshots/\([0-9]*\)/snapshot$|\1|p'
+}
+
+check_base() {
+    local info uuid list parent booted cmdline expected actual
+
+    # A failure here must stop the transaction, not skip the check
+    info="$(btrfs subvolume show "$snapshot")" || fail "cannot read the subvolume"
+    uuid="$(echo "$info" | sed -n 's/^[[:space:]]*Parent UUID:[[:space:]]*//p')"
+    [ -n "$uuid" ] || fail "cannot read the parent of the subvolume"
+    # "-": the snapshot has no parent
+    [ "$uuid" != "-" ] || return 0
+    list="$(btrfs subvolume list -u /)" || fail "cannot list the subvolumes"
+    parent="$(snapshot_number "$(echo "$list" | awk -v uuid="$uuid" '$0 ~ " uuid " uuid " " {print $NF}')")"
+    # The parent is not a snapshot (or was deleted): nothing to check
+    [ -n "$parent" ] || return 0
+
+    # The subvolume mounted on / (field 4 of the line with mount point /)
+    booted="$(snapshot_number "$(awk '$5 == "/" {print $4}' /proc/self/mountinfo)")"
+    if [ "$parent" = "$booted" ]; then
+        cmdline="$(cat /proc/cmdline)" || fail "cannot read the kernel command line"
+        expected="$(echo "$cmdline" | tr ' ' '\n' | sed -n 's/^subvol\.digest=//p')"
+    else
+        expected="$(sed -n 's/^subvol\.digest=//p' "/.snapshots/$parent/snapshot/$DROPIN" 2>/dev/null)"
+    fi
+    # Without an expected digest there is nothing to check
+    [ -n "$expected" ] || return 0
+
+    # shellcheck disable=SC2086
+    actual="$(/usr/bin/subvol-digest $OPTIONS "/.snapshots/$parent/snapshot")" ||
+        fail "cannot compute the digest of the base snapshot $parent"
+    [ "$actual" = "$expected" ] ||
+        fail "the base snapshot $parent was modified: its digest is not $expected"
+}
+
+if [ "$event" = create-snapshot-post ]; then
+    check_base
     rm -f "$dropin" || fail "cannot remove $dropin"
     exit 0
 fi
 
-OPTIONS=
-# shellcheck source=/dev/null
-[ ! -e "$CONFIG" ] || . "$CONFIG"
+if [ "$(btrfs property get "$snapshot" ro)" != "ro=true" ]; then
+    rm -f "$dropin" || fail "cannot remove $dropin"
+    exit 0
+fi
 
 # shellcheck disable=SC2086
 digest="$(/usr/bin/subvol-digest $OPTIONS "$snapshot")" || fail "cannot compute the digest"

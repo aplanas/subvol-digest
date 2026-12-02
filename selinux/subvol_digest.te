@@ -27,6 +27,11 @@ optional_policy(`
 
 # btrfs tree search ioctls (subvol-digest) and subvolume flags (btrfs)
 allow snapper_subvol_digest_plugin_t self:capability sys_admin;
+# btrfs subvolume show and list (statfs)
+fs_getattr_xattr_fs(snapper_subvol_digest_plugin_t)
+
+# The expected digest of the booted snapshot is in /proc/cmdline
+kernel_read_system_state(snapper_subvol_digest_plugin_t)
 
 # /.snapshots/<N>/snapshot
 allow snapper_subvol_digest_plugin_t snapperd_data_t:dir list_dir_perms;
