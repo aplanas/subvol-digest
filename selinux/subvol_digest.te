@@ -1,0 +1,38 @@
+policy_module(subvol_digest, 0.1)
+
+########################################
+#
+# Declarations
+#
+
+gen_require(`
+	type snapperd_data_t;
+')
+
+snapper_plugin_template(subvol_digest)
+
+
+########################################
+#
+# snapper subvol-digest plugin policy
+#
+
+# needed because it is a shell script, that runs subvol-digest, btrfs,
+# stat, rm, mkdir and mv
+corecmd_exec_bin(snapper_subvol_digest_plugin_t)
+corecmd_exec_shell(snapper_subvol_digest_plugin_t)
+optional_policy(`
+	auth_dontaudit_read_passwd_file(snapper_subvol_digest_plugin_t)
+')
+
+# btrfs tree search ioctls (subvol-digest) and subvolume flags (btrfs)
+allow snapper_subvol_digest_plugin_t self:capability sys_admin;
+
+# /.snapshots/<N>/snapshot
+allow snapper_subvol_digest_plugin_t snapperd_data_t:dir list_dir_perms;
+files_list_root(snapper_subvol_digest_plugin_t)
+
+# <snapshot>/etc/kernel/cmdline.d/90-subvol-digest.conf, and
+# /etc/subvol-digest.conf
+files_manage_etc_dirs(snapper_subvol_digest_plugin_t)
+files_manage_etc_files(snapper_subvol_digest_plugin_t)

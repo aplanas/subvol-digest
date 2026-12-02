@@ -1,0 +1,1 @@
+/usr/lib/snapper/plugins/60-subvol-digest\.snapper	--	gen_context(system_u:object_r:snapper_subvol_digest_plugin_exec_t,s0)
