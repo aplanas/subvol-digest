@@ -68,7 +68,9 @@
         files cannot change,
   - [x] refuse to open the root block devices for writing,
   - [ ] build it in OBS (`BuildRequires: clang libbpf-devel`),
-  - [ ] load it from the initrd, before switch-root,
+  - [x] load it from the initrd, before switch-root
+        (`dracut/96subvol-guard`, `--sysroot`, `--pin`): the pinned
+        links stay after switch-root, with no process. Tested on .212,
   - [ ] protect itself: refuse to detach its links or change its maps,
   - [ ] extend the events into the NvPCR.
 - [ ] Check the digest of the base snapshot when a transaction starts.
