@@ -111,9 +111,17 @@ fi
 # shellcheck disable=SC2086
 digest="$(/usr/bin/subvol-digest $OPTIONS "$snapshot")" || fail "cannot compute the digest"
 
+# The digest of /etc leaves out the directory of the drop-in, so the
+# drop-in can have it.  Create the directory first: creating it later
+# would change /etc.  Only a record: the initrd measures /etc on the
+# first boot and compares, but /etc changes after that boot
 mkdir -p "${dropin%/*}" || fail "cannot create ${dropin%/*}"
+# shellcheck disable=SC2086
+etc_digest="$(/usr/bin/subvol-digest $OPTIONS --exclude kernel/cmdline.d "$snapshot/etc" 2>/dev/null)" ||
+    fail "cannot compute the digest of /etc"
 {
     echo "subvol.digest=$digest"
+    echo "subvol.digest.etc=$etc_digest"
     if [ -n "$OPTIONS" ]; then
         echo "subvol.digest.options=$(echo $OPTIONS | tr ' ' ',')"
     fi
