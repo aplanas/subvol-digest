@@ -195,6 +195,10 @@ files:
 
 Most of the time is spent in SHA-256 and in reading the tree.
 
+A strong checksum also makes btrfs slower while the system runs. See
+[docs/performance.md](docs/performance.md), with a comparison with
+dm-integrity.
+
 ## Limits
 
 - Most systems use `crc32c` today, so they need a new filesystem to
@@ -232,9 +236,36 @@ The differences:
 
 Both need a new file system: the checksum is chosen at `mkfs` time.
 
+### dm-verity and dm-integrity
+
+The device mapper has two integrity targets:
+
+- dm-verity: a Merkle tree for a read-only block device. It has one
+  root hash, like this tool, and it checks every read. It needs a
+  read-only image, so it does not fit btrfs snapshots: all the
+  snapshots share one device, and the device changes.
+- dm-integrity: a tag for each sector of a read-write device, usually
+  with LUKS2 `--integrity`. With a key (HMAC or AEAD) it checks every
+  read, like authenticated btrfs. It has no single value, and it does
+  not detect an old valid sector written again (replay).
+
+| | dm-verity | dm-integrity with a key | subvol-digest |
+|---|---|---|---|
+| Writable | No | Yes | The snapshots are read-only |
+| One value | Yes | No | Yes |
+| When it checks | Every read | Every read | At boot. Then btrfs checks the data on every read |
+| A raw write at runtime | Found on the next read | Found on the next read | Found at the next boot |
+| Replay of old data | Found | Not found | Found at the next boot |
+| Key on the system | No | Yes | No |
+
+dm-integrity with a key and subvol-digest can work together: LUKS2
+with `--integrity` finds a raw write at runtime, and subvol-digest
+gives one value for each snapshot.
+
+For the cost of each one, see [docs/performance.md](docs/performance.md).
+
 ### Other
 
-- dm-verity: the same root hash idea, for a read-only block device.
 - fs-verity: a Merkle tree for one file. btrfs supports it.
 - composefs: fs-verity and EROFS. It checks each read.
 
