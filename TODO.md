@@ -120,6 +120,15 @@
 - [ ] `devices` level: protect the SCSI and NVMe character devices of
       the protected disks too (`/dev/sg*`, `/dev/bsg/*`, `/dev/ng*`).
       Find them in sysfs, and check `S_IFCHR` in the BPF program.
+- [ ] Integrity under LUKS2 (`--integrity`, see docs/system.md): check
+      that the installer and `sdbootutil enroll` work with it.
+- [ ] Threat analysis: btrfs `crc32c` on LUKS2 with AEAD, instead of
+      btrfs `sha256`. Nobody can forge a sector without the key, so a
+      strong btrfs checksum may not be needed, and it is cheaper (1.5×
+      write and 1.1× read, against 1.3× and 1.3×). But root can write
+      to `/dev/mapper/root` with valid tags, and craft data with the
+      same `crc32c`. Check every btrfs ioctl, and the role of
+      `bdev_allow_write_mounted=0` and the guard.
 
 ## SELinux relabel
 

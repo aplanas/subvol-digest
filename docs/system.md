@@ -202,6 +202,39 @@ echo "lockdown=integrity bdev_allow_write_mounted=0" > /etc/kernel/cmdline.d/92-
 sdbootutil update-all-entries
 ```
 
+## Optional: integrity under LUKS2
+
+LUKS2 can store a tag for each sector (`cryptsetup luksFormat
+--integrity`). With a key (AEAD or HMAC), a sector that was not written
+by the kernel fails to read.
+
+This does not replace subvol-digest. Root can still change a snapshot
+through the file system, and the new sectors get valid tags. There is
+also no single value to check at boot, and an old valid sector written
+back is not detected.
+
+But it closes gaps of subvol-digest:
+
+| Gap | With integrity under LUKS2 |
+|---|---|
+| With the `snapshots` level, root can write to the LUKS partition | Every changed sector fails to read |
+| After the boot, nothing checks the metadata again | Every block read from the disk is checked |
+| An offline change is found only at the next boot | It is found on the first read |
+
+The cost, compared with LUKS2 alone: writes are 1.9 times slower and
+reads 1.5 times slower (see [performance.md](performance.md)).
+
+Limits:
+
+- The integrity is chosen when the disk is formatted. An existing disk
+  cannot be converted.
+- cryptsetup marks the AEAD modes as experimental.
+- AES-GCM uses a random value for each write, and after very many
+  writes with the same key a value can repeat.
+- Without the journal of dm-integrity, a crash can leave sectors that
+  fail to read. With it, writes are slower.
+- The installer and `sdbootutil enroll` are not tested with it.
+
 ## Disk layouts
 
 The snapshot protection works with any disk layout.
