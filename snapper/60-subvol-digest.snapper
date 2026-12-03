@@ -66,7 +66,7 @@ snapshot_number() {
 }
 
 check_base() {
-    local info uuid list parent booted cmdline expected actual
+    local info uuid list parent booted cmdline booted_digest expected actual
 
     # A failure here must stop the transaction, not skip the check
     info="$(btrfs subvolume show "$snapshot")" || fail "cannot read the subvolume"
@@ -81,14 +81,21 @@ check_base() {
 
     # The subvolume mounted on / (field 4 of the line with mount point /)
     booted="$(snapshot_number "$(awk '$5 == "/" {print $4}' /proc/self/mountinfo)")"
+    cmdline="$(cat /proc/cmdline)" || fail "cannot read the kernel command line"
+    booted_digest="$(echo "$cmdline" | tr ' ' '\n' | sed -n 's/^subvol\.digest=//p')"
     if [ "$parent" = "$booted" ]; then
-        cmdline="$(cat /proc/cmdline)" || fail "cannot read the kernel command line"
-        expected="$(echo "$cmdline" | tr ' ' '\n' | sed -n 's/^subvol\.digest=//p')"
+        expected="$booted_digest"
     else
         expected="$(sed -n 's/^subvol\.digest=//p' "/.snapshots/$parent/snapshot/$DROPIN" 2>/dev/null)"
     fi
-    # Without an expected digest there is nothing to check
-    [ -n "$expected" ] || return 0
+    if [ -z "$expected" ]; then
+        # A system without digests (crc32c, or before this plugin was
+        # installed) has nothing to check.  On a system that boots with
+        # a digest, a base without one was changed: its drop-in was
+        # removed
+        [ -z "$booted_digest" ] || fail "the base snapshot $parent has no digest"
+        return 0
+    fi
 
     # shellcheck disable=SC2086
     actual="$(/usr/bin/subvol-digest $OPTIONS "/.snapshots/$parent/snapshot")" ||
@@ -103,10 +110,16 @@ if [ "$event" = create-snapshot-post ]; then
     exit 0
 fi
 
-if [ "$(btrfs property get "$snapshot" ro)" != "ro=true" ]; then
-    rm -f "$dropin" || fail "cannot remove $dropin"
-    exit 0
-fi
+ro="$(btrfs property get "$snapshot" ro)" || fail "cannot read the ro property"
+case "$ro" in
+    ro=true) ;;
+    ro=false)
+        # A writable snapshot can change: its digest is not valid
+        rm -f "$dropin" || fail "cannot remove $dropin"
+        exit 0
+        ;;
+    *) fail "unknown ro property: $ro" ;;
+esac
 
 # shellcheck disable=SC2086
 digest="$(/usr/bin/subvol-digest $OPTIONS "$snapshot")" || fail "cannot compute the digest"
