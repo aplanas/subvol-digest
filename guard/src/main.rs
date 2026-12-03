@@ -225,6 +225,13 @@ fn root_devices(mount_point: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     Ok(devices)
 }
 
+/// The kernel has this LSM hook: its BPF function is in the kernel BTF.
+fn kernel_has_hook(hook: &str) -> bool {
+    let name = format!("\0bpf_lsm_{hook}\0");
+    fs::read("/sys/kernel/btf/vmlinux")
+        .is_ok_and(|btf| btf.windows(name.len()).any(|w| w == name.as_bytes()))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -344,7 +351,13 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     }
 
     let mut object = MaybeUninit::uninit();
-    let skel = GuardSkelBuilder::default().open(&mut object)?.load()?;
+    let mut open = GuardSkelBuilder::default().open(&mut object)?;
+    // A hook that older kernels do not have (Linux 6.17)
+    if !kernel_has_hook("inode_file_setattr") {
+        println!("the kernel has no inode_file_setattr hook, skip it");
+        open.progs.guard_file_setattr.set_autoload(false);
+    }
+    let skel = open.load()?;
     let add = |map: &dyn MapCore, key: &[u8]| map.update(key, &[1], MapFlags::ANY);
 
     for (key, label) in &readonly {
@@ -401,7 +414,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
 
     // Pinned links stay after the program ends
     if let Some(dir) = &cli.pin {
-        for prog in skel.object().progs_mut() {
+        for prog in skel.object().progs_mut().filter(|p| p.autoload()) {
             let mut link = prog.attach_lsm()?;
             let path = dir.join(prog.name());
             link.pin(&path)?;

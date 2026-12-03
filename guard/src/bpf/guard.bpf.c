@@ -22,6 +22,7 @@
 #include <linux/bpf.h>
 #include <linux/btrfs.h>
 #include <linux/fs.h>
+#include <linux/fsverity.h>
 #include <linux/nvme_ioctl.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -253,7 +254,8 @@ static int check_pins(struct inode *dir, struct dentry *dentry)
 }
 
 // Ioctls that change the files of a subvolume without the inode hooks:
-// inode flags (chattr), defrag (extents), dedupe, and new subvolumes
+// inode flags (chattr), defrag (extents), dedupe, fs-verity (inode
+// flags and items, on a read-only file descriptor), and new subvolumes
 // inside it (a deleted /etc of an old
 // snapshot could be created again).  Deleting a subvolume stays
 // allowed: snapper deletes old snapshots
@@ -267,6 +269,7 @@ static int changes_files(unsigned int cmd, int compat)
 	// The hook only sees the source of a dedupe, not the destinations
 	// (see "Limits" in docs/system.md)
 	case FIDEDUPERANGE:
+	case FS_IOC_ENABLE_VERITY:
 	case BTRFS_IOC_DEFRAG:
 	case BTRFS_IOC_DEFRAG_RANGE:
 	case BTRFS_IOC_SUBVOL_CREATE:
@@ -436,6 +439,15 @@ int BPF_PROG(guard_rename, struct inode *old_dir, struct dentry *old_dentry,
 
 SEC("lsm/inode_setattr")
 int BPF_PROG(guard_setattr, void *idmap, struct dentry *dentry, void *attr, int ret)
+{
+	return ret ? ret : check_dentry(dentry, OP_SETATTR);
+}
+
+// The file_setattr() syscall changes the inode flags without the
+// ioctls (Linux 6.17 and later).  The loader skips this program on
+// older kernels
+SEC("lsm/inode_file_setattr")
+int BPF_PROG(guard_file_setattr, struct dentry *dentry, void *fa, int ret)
 {
 	return ret ? ret : check_dentry(dentry, OP_SETATTR);
 }

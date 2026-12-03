@@ -101,13 +101,14 @@
       changes still work, and the guard (with self-protection) works.
       Do not use `lockdown=confidentiality`: it restricts reading
       kernel memory from BPF, that the guard needs.
-- [ ] Use the `inode_file_setattr` hook (Linux 6.17). The new
+- [x] Use the `inode_file_setattr` hook (Linux 6.17). The new
       `file_setattr()` syscall changes the inode flags without the
-      chattr ioctls, so the guard does not see it. Attach the program
-      only when the kernel has the hook.
-- [ ] Refuse `FS_IOC_ENABLE_VERITY` on protected subvolumes. It works
+      chattr ioctls, so the guard does not see it. The program is
+      loaded only when the kernel has the hook. Tested on .212.
+- [x] Refuse `FS_IOC_ENABLE_VERITY` on protected subvolumes. It works
       on a read-only file descriptor, and changes the inode flags and
-      the items of the file.
+      the items of the file. Tested on .212. btrfs already refuses both
+      on read-only subvolumes: the gap was in the writable ones.
 - [ ] `devices` level: protect the SCSI and NVMe character devices of
       the protected disks too (`/dev/sg*`, `/dev/bsg/*`, `/dev/ng*`).
       Find them in sysfs, and check `S_IFCHR` in the BPF program.
