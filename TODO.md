@@ -109,6 +109,14 @@
       on a read-only file descriptor, and changes the inode flags and
       the items of the file. Tested on .212. btrfs already refuses both
       on read-only subvolumes: the gap was in the writable ones.
+- [ ] Check the digest again at runtime, for example from a timer.
+      Today the metadata is checked only at boot. It costs about 0.2 s
+      with a warm cache. On a mismatch, log it and extend the NvPCR.
+- [ ] Upstream idea: store the checksum of each child block in its
+      parent node. Then the btrfs tree is a Merkle tree, and the kernel
+      can check every read against one root value, without a key.
+      Authenticated btrfs (see "Related work" in the README) checks
+      every read, but needs a key on the running system.
 - [ ] `devices` level: protect the SCSI and NVMe character devices of
       the protected disks too (`/dev/sg*`, `/dev/bsg/*`, `/dev/ng*`).
       Find them in sysfs, and check `S_IFCHR` in the BPF program.
@@ -160,3 +168,7 @@ Open points:
       `.cmdline`. The TPM holds the signing key.
 - [ ] Digest of `/etc` at clean shutdown, signed with the same key.
 - [ ] Old UKIs: refuse them, for example with a TPM NV counter.
+- Considered: a keyed expected digest, like authenticated btrfs
+  (HMAC, with a key sealed in the TPM). The snapper plugin needs the
+  key during the transaction, so root can use it too. The signed UKI
+  gives the same protection with existing tools.

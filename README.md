@@ -83,6 +83,8 @@ sudo btrfstune --csum sha256 /dev/sdX
 
 This option is experimental. It exists only when btrfs-progs is built
 with `--enable-experimental`. The openSUSE package does not have it.
+btrfs-progs 7.1 rewrote the conversion, and it now converts all the
+metadata and data, but the option is still experimental.
 
 For a root filesystem, run it from a rescue system, because the
 filesystem must be unmounted.
@@ -199,6 +201,42 @@ Most of the time is spent in SHA-256 and in reading the tree.
   use this tool.
 - The tool checks the subvolume once. It does not check each read.
   For that, see composefs (fs-verity and EROFS).
+
+## Related work
+
+### Authenticated btrfs
+
+In 2019 and 2020 Johannes Thumshirn proposed authenticated btrfs. It
+was not merged.
+
+- [RFC](https://lore.kernel.org/linux-btrfs/20191015121405.19066-1-jthumshirn@suse.de/) (October 2019)
+- [v2](https://www.spinics.net/lists/linux-btrfs/msg101092.html) and
+  [v3](https://patchwork.kernel.org/project/linux-btrfs/patch/20200514092415.5389-3-jth@kernel.org/) (2020)
+- [LWN article](https://lwn.net/Articles/818842/)
+
+The idea is close to this tool: btrfs already has a checksum for each
+metadata block and each data block, so make these checksums strong.
+The series adds a keyed checksum, HMAC(SHA-256). Without the key,
+nobody can write a valid checksum.
+
+The differences:
+
+| | Authenticated btrfs | subvol-digest |
+|---|---|---|
+| Checksum | HMAC(SHA-256), with a secret key | SHA-256 or BLAKE2, no key |
+| Where is the trust | The key, on the running system | The expected digest, in the boot entry (measured into the TPM, or signed in a UKI) |
+| When it checks | Every read, in the kernel | Once, at boot. Then btrfs checks the data against the checksums on every read |
+| One value for the whole tree | No | Yes: it can be measured and attested |
+| Scope | The whole file system | One subvolume |
+| Kernel change | Yes | No |
+
+Both need a new file system: the checksum is chosen at `mkfs` time.
+
+### Other
+
+- dm-verity: the same root hash idea, for a read-only block device.
+- fs-verity: a Merkle tree for one file. btrfs supports it.
+- composefs: fs-verity and EROFS. It checks each read.
 
 ## Source
 

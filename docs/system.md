@@ -25,6 +25,32 @@ encryption (FDE), the TPM only unlocks the disk with the expected
 command line. So the expected digest cannot change without the TPM
 noticing.
 
+## Threat model
+
+subvol-digest protects against:
+
+- Changes to a snapshot after its transaction, made at runtime by root
+  or by a program running as root. The guard refuses them, and the
+  next boot check finds them.
+- Changes made offline, with access to the disk. The boot check finds
+  them. With FDE, the attacker cannot even write valid data.
+
+subvol-digest trusts:
+
+- The system during an update. The snapper plugin computes the digest
+  of the new snapshot. If root is compromised at that time, it can
+  change the snapshot first. The digest then records the changed
+  snapshot.
+- The kernel. A compromised kernel can remove the guard and change the
+  snapshots. The boot check finds the change at the next boot.
+- The boot chain: FDE with a TPM, or Secure Boot with a UKI. Without
+  them, an attacker can change the expected digest or the initrd.
+
+The boot check runs once. After the boot, btrfs checks the file data
+against the checksums on every read, but nothing checks the metadata
+again. The guard and `bdev_allow_write_mounted=0` stop the writes that
+could change it.
+
 ## Requirements
 
 - The root file system is btrfs, with a strong checksum: `sha256` or
