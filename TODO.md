@@ -232,7 +232,27 @@ Open points:
 ## Without FDE
 
 - [ ] Secure Boot and a locally signed UKI with the digest in
-      `.cmdline`. The TPM holds the signing key.
+      `.cmdline`. The TPM holds the signing key. This gives
+      enforcement, not only detection: the firmware refuses a changed
+      UKI, and systemd-stub ignores a command line from outside. With
+      a separate kernel and initrd (Type #1 entries) Secure Boot does
+      not help the snapshot: shim checks only the kernel, the initrd
+      is not signed, and the command line comes from the entry file.
+      Details:
+      - each snapshot has its own digest: sign a command line addon
+        (`.addon.efi`) with only `subvol.digest=`, instead of a new UKI
+        for each transaction. sdbootutil already puts the command line
+        in an addon (`UKI_CMDLINE="yes"`),
+      - without FDE the signing key must not be readable on the disk:
+        keep it in the TPM, not exportable, usable only by the
+        legitimate running system (a policy on its PCRs), with a TPM
+        OpenSSL provider or PKCS#11 for `systemd-sbsign`. Check first
+        how sdbootutil stores and protects its addon key,
+      - old signed addons stay valid: rollback needs them, but they
+        also allow a downgrade to an old vulnerable snapshot (see the
+        NV counter below),
+      - the `/etc` of the booted snapshot stays unprotected, as with
+        FDE.
 - [ ] Digest of `/etc` at clean shutdown, signed with the same key.
 - [ ] Old UKIs: refuse them, for example with a TPM NV counter.
 - Considered: a keyed expected digest, like authenticated btrfs
