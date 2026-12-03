@@ -43,8 +43,6 @@ subvol-digest trusts:
   snapshot.
 - The kernel. A compromised kernel can remove the guard and change the
   snapshots. The boot check finds the change at the next boot.
-- Root, against the guard. Root can remove the guard by unmounting the
-  BPF file system. The boot check finds a change at the next boot.
 - The boot chain: FDE with a TPM, or Secure Boot with a UKI. Without
   them, an attacker can change the expected digest or the initrd.
 
@@ -64,6 +62,9 @@ could change it.
 - Full disk encryption with a TPM, or Secure Boot with a UKI. Without
   them, an attacker can change the boot entry and the initrd.
 - The SELinux policy of the snapper plugin (see "Limits").
+- For the guard: Linux 6.0 or later with BPF LSM (`CONFIG_BPF_LSM`, and
+  `bpf` in the `lsm=` list), and cgroup v2. Linux 6.17 or later also
+  covers the `file_setattr()` system call.
 
 ## Packages
 
@@ -140,8 +141,9 @@ know for sure that this is the first boot.
 
 ### After the boot: the guard
 
-The guard is a BPF program in the kernel. The initrd loads it before
-switch-root, and it stays active after.
+The guard is a set of BPF programs in the kernel. The initrd loads
+them before switch-root, and attaches them to the root cgroup, so they
+run for every process. They stay active until the next boot.
 
 It refuses changes to:
 
@@ -153,12 +155,17 @@ The snapshots newer than the booted one are not protected: a
 transaction writes them. The `/etc` of the booted snapshot is not
 protected: it is the `/etc` of the running system.
 
-The guard protects itself in part: nobody can remove its pinned links,
-detach them, or replace its programs. But root can remove it by
-unmounting the BPF file system (`/sys/fs/bpf`, or `/sys`). Then the
-snapshots can change, and the boot check finds the change at the next
-boot. The guard makes changes harder; the boot check is what enforces
-the protection.
+Nobody can remove the guard until the next boot, not even root. The
+programs stay attached to the root cgroup without any process, file or
+mount that root could remove, and the guard refuses the only command
+that detaches them (`BPF_PROG_DETACH`). It also refuses to attach other
+programs of the same kind, and to load programs that replace the code
+of other programs.
+
+The guard still lets snapper delete old snapshots. To delete the `/etc`
+of an old snapshot, btrfs asks for write permission on the snapshot.
+The guard gives it only inside that delete command, and only for that
+directory.
 
 ## Guard levels
 
@@ -301,7 +308,8 @@ the command line cannot be edited.
 ### Update the guard
 
 A new version of the guard is active after the next boot. The update
-rebuilds the initrd, where the guard starts.
+rebuilds the initrd, where the guard starts. The running guard cannot
+be removed or replaced.
 
 ### When the boot check fails
 
@@ -353,13 +361,15 @@ recover:
 - With the `snapshots` level, root can write to the LUKS partition.
   Without the volume key the data is garbage, and btrfs refuses to read
   it.
-- Root can remove the guard by unmounting the BPF file system
-  (`/sys/fs/bpf`, or `/sys` with `umount -l`). The kernel has no way to
-  attach a BPF LSM program for good, and the mount tree changes too
-  often (switch-root, transactions) to refuse only the attacks.
-- While the guard runs, nobody can detach or replace any BPF link on
-  the system, and nobody can load `BPF_PROG_TYPE_EXT` programs. The
-  guard cannot tell its own links from the others.
+- The kernel allows only 10 different hooks for all the BPF LSM
+  programs attached to cgroups (`BPF_LSM_CGROUP`), and the guard uses
+  all of them. While it runs, no other program of this kind can be
+  attached, and nobody can load `BPF_PROG_TYPE_EXT` programs.
+- To fit in 10 hooks, the guard checks write permission
+  (`inode_permission`). The kernel asks it for every part of every path,
+  so path lookups get slower: about 20% in a loop of `stat()` on a deep
+  path, and about 1% for `find /usr`. See
+  [performance.md](performance.md).
 - Root can use a protected file as the destination of a dedupe
   (`FIDEDUPERANGE`). The data cannot change (dedupe only shares the
   same data), but the extents can, and then the next boot check fails.

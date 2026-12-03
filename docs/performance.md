@@ -280,6 +280,40 @@ same checksum. Then the digest does not change, and the data is not
 protected. This is why subvol-digest refuses them (see
 `--allow-weak-csum` in the README).
 
+## The cost of the guard
+
+The guard adds a check to some file operations. It was measured on a
+VM with one CPU (Intel Skylake), with
+[`bench/hook-bench.py`](../bench/hook-bench.py): 200,000 `stat()` of a
+file in a deep path, 20,000 files created, written and removed, and
+100,000 open, read and close of a file. Each workload runs five times,
+and the test was repeated four times, in turns. The tables show the
+median.
+
+The guard uses BPF LSM programs attached to the root cgroup
+(`BPF_LSM_CGROUP`), so that root cannot remove it. The kernel allows only
+10 hooks for these programs, so the guard checks write permission
+(`inode_permission`) instead of a hook for each operation. The kernel
+asks for this permission for every part of every path, also to read.
+
+The cost of one empty `inode_permission` program, in the two ways to
+attach it:
+
+| | `stat()` | Create and remove | Open and read |
+|---|---|---|---|
+| Classic BPF LSM program | 1.1× slower | 1.0× | 1.1× slower |
+| BPF LSM program on a cgroup | 1.2× slower | 1.0× | 1.1× slower |
+
+The guard itself costs about the same as the empty program on a
+cgroup: its checks stop early for a read. A loop of `stat()` on a deep
+path is the worst case. Real tools ask for fewer permissions: `find
+/usr` (22,618 entries) is about 1% slower.
+
+Half of the cost comes from the `inode_permission` hook itself, and
+half from running it for a cgroup. If the kernel allowed more hooks
+(`CGROUP_LSM_NUM`, today 10), the guard could use a hook for each
+operation again, and avoid `inode_permission`.
+
 ## Limits of these measurements
 
 - A VM with two CPUs. The disk is a file on the NVMe drive of the

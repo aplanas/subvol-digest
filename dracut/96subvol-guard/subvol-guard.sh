@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Start subvol-guard in the initrd, and pin its links.
+# Start subvol-guard in the initrd.  It attaches its programs to the root
+# cgroup, where they stay until the next boot.
 #
 # Kernel command line:
 #   subvol-guard=snapshots   protect the booted snapshot, the older
@@ -38,4 +39,4 @@ case "$level" in
 esac
 
 # shellcheck disable=SC2086
-exec /usr/bin/subvol-guard --sysroot /sysroot --root --etc $options --pin /sys/fs/bpf/subvol-guard
+exec /usr/bin/subvol-guard --sysroot /sysroot --root --etc $options --persist

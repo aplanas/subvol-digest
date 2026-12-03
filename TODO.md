@@ -6,7 +6,7 @@
       `set-read-only-post`, write the digest as a kernel command line
       drop-in, `<snapshot>/etc/kernel/cmdline.d/90-subvol-digest.conf`.
       sdbootutil adds it to the boot entry, without changes in
-      sdbootutil (tested on .220, and end to end on .212: a changed
+      sdbootutil (tested on MicroOS, also end to end: a changed
       snapshot shows the message and powers off).
   - The drop-in is unique for each snapshot. A new snapshot gets a
     copy of the `/etc` of its parent, with the drop-in of the parent:
@@ -30,7 +30,7 @@
 - [x] Old `/etc` (snapshots older than the booted one): the guard
       refuses to change its files (`--etc`). It stays a writable
       subvolume, so a rollback works: the `/etc` of the booted snapshot
-      is not protected. Tested on .212, also snapshot deletion.
+      is not protected. Tested on MicroOS, also snapshot deletion.
 - [x] Measure the `/etc` of the booted snapshot into the NvPCR at every
       boot (no enforcement), before the first boot merge. The last
       record of a snapshot is the state of its `/etc` when it stopped
@@ -38,7 +38,7 @@
 - [x] New `/etc` (not booted yet): recorded, not enforced. The plugin
       writes `subvol.digest.etc` (`--exclude kernel/cmdline.d`) in the
       drop-in, and the initrd measures `/etc` on the first boot, before
-      the merge, and logs both values. Tested on .212.
+      the merge, and logs both values. Tested on MicroOS.
 - [ ] Enforce the new `/etc` on the first boot. NvPCRs are cleared on
       each boot (`TPMA_NV_CLEAR_STCLEAR`), so "has this snapshot booted"
       needs a persistent NV index, a log on disk to replay, and an
@@ -46,10 +46,10 @@
       an alternative first.
 - [x] Initrd service (`dracut/95subvol-digest`): compute the digest of
       `/sysroot` before switch-root. If it is not the value of
-      `subvol.digest=`, stop the boot. Tested on .104.
+      `subvol.digest=`, stop the boot. Tested on Tumbleweed.
 - [x] On failure, show a message and power off, instead of the
       emergency shell (it runs after LUKS is unlocked, and it offers
-      Control-D). Tested on .104.
+      Control-D). Tested on Tumbleweed.
 - [x] Extend the digest into the NvPCR `subvol` (`nvpcr/subvol.nvpcr`).
       NvPCRs need a measured UKI boot; they do not work with GRUB.
 - [ ] Agree on the NV index of `subvol` with systemd upstream (the
@@ -71,11 +71,11 @@
   - [ ] build it in OBS (`BuildRequires: clang libbpf-devel`),
   - [x] load it from the initrd, before switch-root
         (`dracut/96subvol-guard`, `--sysroot`, `--pin`): the pinned
-        links stay after switch-root, with no process. Tested on .212,
+        links stay after switch-root, with no process. Tested on MicroOS,
   - [x] protect itself: the maps are frozen, and it refuses to remove
         or rename its pins, detach or replace a link, and load
         `BPF_PROG_TYPE_EXT` programs. A new version takes effect only
-        after a reboot. Tested on .212,
+        after a reboot. Tested on MicroOS,
   - [x] allow unmounting its bpffs (0.1.1). 0.1.0 refused every
         unmount of it, so every transaction left its mounts behind
         (tukit bind-mounts /sys), and `umount -l /sys` still removed
@@ -96,31 +96,56 @@
         called (checked in Linux 7.3.3). Refusing writes to
         `cgroup.procs` or `cgroup.kill` breaks systemd. So the process
         has the same kind of hole as the bpffs, for more code,
+  - [x] attach the programs to the root cgroup (0.2.0):
+        `BPF_LSM_CGROUP` programs with `BPF_PROG_ATTACH`, and
+        `BPF_F_ALLOW_MULTI`. They stay with no link, pin or process; the
+        root cgroup cannot be removed; the `bpf` hook refuses
+        `BPF_PROG_DETACH`, and attaching other `BPF_LSM_CGROUP` programs
+        (`BPF_PROG_ATTACH`, `BPF_LINK_CREATE`). So root cannot remove the
+        guard until the next boot. Tested on MicroOS: loaded in the
+        initrd, active after switch-root, detach refused, unmounting
+        `/sys/fs/bpf` has no effect, systemd cgroup programs
+        (`IPAddressDeny=`, `DeviceAllow=`) still work,
+  - [x] fit in 10 hooks: the kernel allows only 10 hooks for all the
+        `BPF_LSM_CGROUP` programs (`CGROUP_LSM_NUM`). `inode_permission`
+        replaces the hooks for open, create, link, unlink, rmdir and
+        rename. Cost: about 1.2× on a loop of `stat()` of a deep path,
+        1% on `find /usr` (docs/performance.md),
+  - [x] let snapper delete old snapshots: btrfs asks for write
+        permission on the parent before it deletes a nested subvolume
+        (the `/etc` of an old snapshot). `file_ioctl` gives a grant for
+        `BTRFS_IOC_SNAP_DESTROY` on a protected directory, kept in task
+        storage, and `inode_permission` accepts it only for that
+        directory and only in an ioctl system call. Every ioctl drops
+        the grant first. Tested on MicroOS: snapper delete works, a grant
+        left by a failed delete cannot be used by `unlinkat()`,
+  - [ ] upstream idea: raise `CGROUP_LSM_NUM`, or make it a config
+        option. With more hooks, the guard can drop `inode_permission`
+        and most of its cost,
   - [ ] upstream idea: BPF LSM links that cannot be detached until the
-        next boot, like lockdown. This is the real fix: without it,
-        every object that holds the links (a mount, a process) can be
-        destroyed by root in a way that has no LSM hook,
+        next boot, like lockdown. The cgroup attachment gives this today,
+        but only for 10 hooks,
   - [ ] extend the events into the NvPCR.
 - [x] Check the digest of the base snapshot when a transaction starts
       (snapper plugin, `create-snapshot-post`). The expected digest of
       the booted snapshot comes from `/proc/cmdline`, the one of another
       snapshot from its drop-in. A modified base stops the transaction.
-      Any failure of the check stops it too. Tested on .212.
+      Any failure of the check stops it too. Tested on MicroOS.
 - [x] Guard levels in the kernel command line: `subvol-guard=snapshots`,
       `devices` or `off` (none: off). The packages
       `subvol-guard-snapshots` and `subvol-guard-devices` add the
       option with a drop-in in `/usr/lib/kernel/cmdline.d/`; a file
       with the same name in `/etc` replaces it. `devices` protects all
       the devices of the root btrfs (btrfs RAID too) and the devices
-      under them (LUKS, LVM, MD RAID). Tested on .212.
+      under them (LUKS, LVM, MD RAID). Tested on MicroOS.
 - [x] Device protection is optional (strict mode): `devices` adds
       `--root-devices`. It refuses LUKS
       header changes (`sdbootutil enroll`), resize and encryption
       tools. The command line is measured: removing it for one boot is
       noticed by the TPM, and with Secure Boot and a UKI it cannot be
-      edited. Tested on .212.
+      edited. Tested on MicroOS.
 - [x] Kernel: `lockdown=integrity` (automatic with Secure Boot) and
-      `bdev_allow_write_mounted=0`. Tested on .212: the kernel refuses
+      `bdev_allow_write_mounted=0`. Tested on MicroOS: the kernel refuses
       raw writes to the mounted file system device, LUKS header
       changes still work, and the guard (with self-protection) works.
       Do not use `lockdown=confidentiality`: it restricts reading
@@ -128,10 +153,10 @@
 - [x] Use the `inode_file_setattr` hook (Linux 6.17). The new
       `file_setattr()` syscall changes the inode flags without the
       chattr ioctls, so the guard does not see it. The program is
-      loaded only when the kernel has the hook. Tested on .212.
+      loaded only when the kernel has the hook. Tested on MicroOS.
 - [x] Refuse `FS_IOC_ENABLE_VERITY` on protected subvolumes. It works
       on a read-only file descriptor, and changes the inode flags and
-      the items of the file. Tested on .212. btrfs already refuses both
+      the items of the file. Tested on MicroOS. btrfs already refuses both
       on read-only subvolumes: the gap was in the writable ones.
 - [ ] Check the digest again at runtime, for example from a timer.
       Today the metadata is checked only at boot. It costs about 0.2 s
@@ -169,7 +194,7 @@ the labels against the new policy of the snapshot (`-c`). Then the
 marker `/etc/selinux/.autorelabel-root-done` tells the initrd to
 relabel only the other file systems (`/var`, `/etc`).
 
-Two versions, tested on .212 (a `selinux-policy-targeted` update, then
+Two versions, tested on MicroOS (a `selinux-policy-targeted` update, then
 two boots with the same digest):
 
 | Version | Branches |

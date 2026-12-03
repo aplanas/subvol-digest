@@ -1,21 +1,26 @@
 //! subvol-guard: protect btrfs snapshots at runtime with BPF LSM.
 //!
-//! It refuses to make a protected subvolume writable again, and to open
-//! a protected block device for writing.  It prints one line for each
-//! event, and runs until it is killed.  When the process ends, the
-//! kernel removes the BPF programs.
+//! It refuses to make a protected subvolume writable again, to change
+//! its files, and to open a protected block device for writing.
+//!
+//! The BPF programs are BPF_LSM_CGROUP programs, attached to the root
+//! cgroup, so they run for every task.  With --persist they are attached
+//! with BPF_PROG_ATTACH and the program exits: they stay until the next
+//! boot, and nobody can detach them.  Without it they are attached with
+//! links, the program prints one line for each event, and the kernel
+//! removes them when the program ends.
 
 use std::error::Error;
 use std::fs::{self, File};
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Parser;
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
-use libbpf_rs::{MapCore, MapFlags, MapHandle, RingBufferBuilder};
+use libbpf_rs::{Link, MapCore, MapFlags, MapHandle, ProgramMut, RingBufferBuilder, libbpf_sys};
 
 #[path = "../../src/btrfs.rs"]
 mod btrfs;
@@ -58,10 +63,11 @@ struct Cli {
     #[arg(long, value_name = "DIR", default_value = "/")]
     sysroot: PathBuf,
 
-    /// Pin the BPF links in this bpffs directory and exit.  The
-    /// protection stays after the program ends, also after switch-root
-    #[arg(long, value_name = "DIR")]
-    pin: Option<PathBuf>,
+    /// Attach the BPF programs to the root cgroup and exit.  They stay
+    /// until the next boot, also after switch-root, and nobody can
+    /// detach them
+    #[arg(long)]
+    persist: bool,
 }
 
 const EVENT_SETFLAGS: u32 = 1;
@@ -232,6 +238,40 @@ fn kernel_has_hook(hook: &str) -> bool {
         .is_ok_and(|btf| btf.windows(name.len()).any(|w| w == name.as_bytes()))
 }
 
+/// The root of the cgroup v2 hierarchy.  The programs attached to it run
+/// for every task.
+fn root_cgroup() -> Result<File, Box<dyn Error>> {
+    const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+    let dir = File::open("/sys/fs/cgroup")?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut st) } < 0
+        || st.f_type as i64 != CGROUP2_SUPER_MAGIC
+    {
+        return Err("/sys/fs/cgroup is not a cgroup v2 file system".into());
+    }
+    Ok(dir)
+}
+
+/// Attach a program to the cgroup with BPF_PROG_ATTACH.  Unlike a link,
+/// this needs no open file descriptor: the program stays attached until
+/// BPF_PROG_DETACH, that the bpf program refuses.  BPF_F_ALLOW_MULTI: the
+/// programs of the root cgroup run for all the cgroups below it.
+fn attach_persistent(prog: &ProgramMut, cgroup: &File) -> Result<(), Box<dyn Error>> {
+    let ret = unsafe {
+        libbpf_sys::bpf_prog_attach(
+            prog.as_fd().as_raw_fd(),
+            cgroup.as_raw_fd(),
+            libbpf_sys::BPF_LSM_CGROUP,
+            libbpf_sys::BPF_F_ALLOW_MULTI,
+        )
+    };
+    if ret < 0 {
+        let name = prog.name().to_string_lossy();
+        return Err(format!("attach {name}: {}", std::io::Error::from_raw_os_error(-ret)).into());
+    }
+    Ok(())
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -271,14 +311,10 @@ fn print_event(data: &[u8]) -> i32 {
         EVENT_WRITE => {
             // Keep in sync with OP_* in guard.bpf.c
             let op = match event.flags {
-                1 => "open for writing".to_string(),
-                2 => "create".to_string(),
-                3 => "link".to_string(),
-                4 => "unlink".to_string(),
-                5 => "rename".to_string(),
                 6 => "change attributes".to_string(),
                 7 => "change extended attributes".to_string(),
                 8 => format!("ioctl {:#x}", event.dev),
+                9 => "write (open for writing, create, remove or rename)".to_string(),
                 _ => "change".to_string(),
             };
             println!(
@@ -288,7 +324,6 @@ fn print_event(data: &[u8]) -> i32 {
         }
         EVENT_GUARD => {
             let what = match event.flags {
-                1 => "remove or rename the pinned links".to_string(),
                 3 => format!("bpf command {}", event.dev),
                 _ => "change the guard".to_string(),
             };
@@ -386,44 +421,35 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         );
     }
 
-    // Self-protection: the pinned links, and their directory, cannot be
-    // removed or renamed.  Unmounting the bpffs is allowed: the mount
-    // tree changes too often (switch-root, transactions) to tell an
-    // attack from a normal unmount
-    if let Some(dir) = &cli.pin {
-        fs::create_dir_all(dir)?;
-        let meta = fs::metadata(dir)?;
-        let dev = kernel_dev(meta.dev());
-        // struct guard_dir in guard.bpf.c: dev, padding, ino
-        let mut guard_dir = [0u8; 16];
-        guard_dir[..4].copy_from_slice(&dev.to_ne_bytes());
-        guard_dir[8..].copy_from_slice(&meta.ino().to_ne_bytes());
-        add(&skel.maps.guard_dirs, &guard_dir)?;
-    }
-
     // Nothing can change the maps from userspace anymore
     for map in [
         &skel.maps.readonly_subvols,
         &skel.maps.protected_subvols,
         &skel.maps.protected_devs,
-        &skel.maps.guard_dirs,
+        &skel.maps.destroy_grants,
     ] {
         MapHandle::try_from(map)?.freeze()?;
     }
 
-    // Pinned links stay after the program ends
-    if let Some(dir) = &cli.pin {
-        for prog in skel.object().progs_mut().filter(|p| p.autoload()) {
-            let mut link = prog.attach_lsm()?;
-            let path = dir.join(prog.name());
-            link.pin(&path)?;
-            println!("pinned {}", path.display());
+    // The bpf program refuses to attach more BPF_LSM_CGROUP programs, so
+    // it goes last
+    let cgroup = root_cgroup()?;
+    let mut progs: Vec<ProgramMut> = skel.object().progs_mut().filter(|p| p.autoload()).collect();
+    progs.sort_by_key(|p| p.name() == "guard_bpf");
+
+    if cli.persist {
+        for prog in &progs {
+            attach_persistent(prog, &cgroup)?;
+            println!("attached {}", prog.name().to_string_lossy());
         }
         return Ok(());
     }
 
-    let mut skel = skel;
-    skel.attach()?;
+    // Links: the kernel detaches the programs when the process ends
+    let _links: Vec<Link> = progs
+        .iter()
+        .map(|p| p.attach_cgroup(cgroup.as_raw_fd()))
+        .collect::<Result<_, _>>()?;
 
     let mut builder = RingBufferBuilder::new();
     builder.add(&skel.maps.events, print_event)?;

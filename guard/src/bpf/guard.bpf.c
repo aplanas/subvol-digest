@@ -4,18 +4,31 @@
 //
 // - file_ioctl: refuse to clear the read-only flag of a protected
 //   btrfs subvolume (BTRFS_IOC_SUBVOL_SETFLAGS).
-// - file_open: refuse to open a protected block device for writing.
-// - file_open and the inode hooks: refuse to change the files of a
-//   protected subvolume (open for writing, create, link, unlink,
-//   rename, attributes and extended attributes).  This protects the
-//   /etc of the older snapshots, that are writable subvolumes.
-// - Self-protection: refuse to remove the pinned links (unlink, rename
-//   or rmdir in their bpffs directory), to detach or replace a link,
-//   and to load programs that replace the functions of other programs
-//   (BPF_PROG_TYPE_EXT).  The maps are frozen by the loader, so they
-//   cannot change from userspace.  Unmounting the bpffs is allowed:
-//   the mount tree changes too often (switch-root clones /sys, and
-//   transactions make copies) to tell an attack from a normal unmount.
+// - inode_permission: refuse to write to a protected block device, and
+//   to write to a protected subvolume (open for writing, truncate, and
+//   create, link, unlink or rename in a directory: they all ask for
+//   write permission on the inode or its directory).
+// - inode_setattr, the xattr and ACL hooks, file_ioctl and
+//   inode_file_setattr: refuse the changes of a protected subvolume that
+//   do not ask for write permission (attributes, extended attributes,
+//   ACLs, inode flags).  This protects the /etc of the older snapshots,
+//   that are writable subvolumes.
+// - Self-protection: refuse to detach, replace or add BPF_LSM_CGROUP
+//   programs, and to load programs that replace the functions of other
+//   programs (BPF_PROG_TYPE_EXT).  The maps are frozen by the loader,
+//   so they cannot change from userspace.
+//
+// The programs are BPF_LSM_CGROUP programs.  The loader attaches them to
+// the root cgroup with BPF_PROG_ATTACH: they run for every task, and
+// they stay attached with no link, pin or process.  The root cgroup
+// cannot be removed, and the only way to detach them is BPF_PROG_DETACH,
+// that the bpf hook refuses.  So they stay until the next boot.  They
+// return 1 to allow and 0 to refuse (the kernel returns EPERM).
+//
+// The kernel allows only 10 different hooks for all the BPF_LSM_CGROUP
+// programs of the system (CGROUP_LSM_NUM), and the guard uses all of
+// them.  This is why one inode_permission hook replaces the hooks for
+// open, create, link, unlink and rename.
 //
 // The kernel types are declared here with only the fields we read.
 // CO-RE fixes their offsets for the running kernel, so the program does
@@ -35,13 +48,14 @@
 // of them, and scsi/sg.h is a libc header
 #define SG_IO 0x2285
 #define BTRFS_SUBVOL_RDONLY (1ULL << 1)
-#define FMODE_WRITE 0x2
+#define MAY_WRITE 0x2
+#define S_IFDIR 0040000
+#define MAY_APPEND 0x8
 #define S_IFMT 00170000
 #define S_IFBLK 0060000
 #define EPERM 1
 
 #define BTRFS_SUPER_MAGIC 0x9123683E
-#define BPF_FS_MAGIC 0xcafe4a11
 
 #define EVENT_SETFLAGS 1
 #define EVENT_BLKOPEN 2
@@ -49,17 +63,12 @@
 #define EVENT_GUARD 4
 
 // Keep in sync with print_event in main.rs
-#define OP_OPEN 1
-#define OP_CREATE 2
-#define OP_LINK 3
-#define OP_UNLINK 4
-#define OP_RENAME 5
 #define OP_SETATTR 6
 #define OP_XATTR 7
 #define OP_IOCTL 8
+#define OP_WRITE 9
 
 // Keep in sync with print_event in main.rs
-#define GUARD_PIN 1
 #define GUARD_BPF_CMD 3
 
 typedef struct {
@@ -75,7 +84,6 @@ struct super_block {
 struct inode {
 	unsigned short i_mode;
 	unsigned int i_rdev;
-	unsigned long i_ino;
 	struct super_block *i_sb;
 } __attribute__((preserve_access_index));
 
@@ -86,6 +94,16 @@ struct dentry {
 struct file {
 	struct inode *f_inode;
 	unsigned int f_mode;
+} __attribute__((preserve_access_index));
+
+// The registers of the task at the system call: the system call number
+// is in orig_ax (x86) or syscallno (arm64).  CO-RE ignores the ___suffix
+struct pt_regs___x86 {
+	long orig_ax;
+} __attribute__((preserve_access_index));
+
+struct pt_regs___arm64 {
+	int syscallno;
 } __attribute__((preserve_access_index));
 
 struct btrfs_key {
@@ -146,21 +164,18 @@ struct {
 	__type(value, __u8);
 } protected_devs SEC(".maps");
 
-// The bpffs directory of the pinned links.  Keep in sync with
-// guard_dir in main.rs
-struct guard_dir {
-	__u32 dev;	/* kernel dev_t of the bpffs */
-	__u32 pad;
-	__u64 ino;
-};
-
+// A task that runs BTRFS_IOC_SNAP_DESTROY on a directory of a protected
+// subvolume can delete one subvolume inside it: snapper deletes the /etc
+// of old snapshots.  btrfs asks for write permission on the directory
+// first, and only then checks that the target is a subvolume.  The
+// value is the inode of the directory.  The loader freezes this map, so
+// only the BPF programs write to it
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4);
-	__type(key, struct guard_dir);
-	__type(value, __u8);
-} guard_dirs SEC(".maps");
-
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u64);
+} destroy_grants SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -219,30 +234,6 @@ static int check_dentry(struct dentry *dentry, __u64 op)
 	return check_write(BPF_CORE_READ(dentry, d_inode), op);
 }
 
-static int is_guard_dir(struct inode *inode)
-{
-	struct guard_dir key = {};
-
-	if (!inode)
-		return 0;
-	key.dev = BPF_CORE_READ(inode, i_sb, s_dev);
-	key.ino = BPF_CORE_READ(inode, i_ino);
-	return bpf_map_lookup_elem(&guard_dirs, &key) != NULL;
-}
-
-// Refuse to remove or rename the pinned links, or their directory.
-// The directory and the entry are on the same file system, so only a
-// bpffs needs the lookups
-static int check_pins(struct inode *dir, struct dentry *dentry)
-{
-	if (!dir || BPF_CORE_READ(dir, i_sb, s_magic) != BPF_FS_MAGIC)
-		return 0;
-	if (!is_guard_dir(dir) && !is_guard_dir(BPF_CORE_READ(dentry, d_inode)))
-		return 0;
-	send_event(EVENT_GUARD, 0, GUARD_PIN, 0, 1);
-	return -EPERM;
-}
-
 // Ioctls that change the files of a subvolume without the inode hooks:
 // inode flags (chattr), defrag (extents), dedupe, fs-verity (inode
 // flags and items, on a read-only file descriptor), and new subvolumes
@@ -297,10 +288,57 @@ static int check_dev(__u32 dev)
 	return -EPERM;
 }
 
+// The current system call is ioctl (also the 32-bit one)
+static int in_ioctl(void)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	void *regs = (void *)bpf_task_pt_regs(task);
+	long nr = -1;
+
+	if (bpf_core_field_exists(struct pt_regs___x86, orig_ax)) {
+		nr = BPF_CORE_READ((struct pt_regs___x86 *)regs, orig_ax);
+		return nr == 16 || nr == 54;	/* x86_64, i386 */
+	}
+	if (bpf_core_field_exists(struct pt_regs___arm64, syscallno)) {
+		nr = BPF_CORE_READ((struct pt_regs___arm64 *)regs, syscallno);
+		return nr == 29 || nr == 54;	/* arm64, arm */
+	}
+	return 0;
+}
+
+// Write permission on a directory of a protected subvolume, asked by
+// BTRFS_IOC_SNAP_DESTROY of the same task, in the same ioctl
+static int destroy_granted(struct inode *dir)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	__u64 *grant;
+
+	grant = bpf_task_storage_get(&destroy_grants, task, 0, 0);
+	if (!grant || *grant != (__u64)dir || !in_ioctl())
+		return 0;
+	bpf_task_storage_delete(&destroy_grants, task);
+	return 1;
+}
+
 static int check_ioctl(struct file *file, unsigned int cmd, unsigned long arg, int compat)
 {
 	struct inode *inode = file->f_inode;
+	struct task_struct *task = bpf_get_current_task_btf();
 	struct subvol_key key;
+	__u64 *grant;
+
+	// A grant is valid only in the ioctl that made it
+	if (bpf_task_storage_get(&destroy_grants, task, 0, 0))
+		bpf_task_storage_delete(&destroy_grants, task);
+
+	if (cmd == BTRFS_IOC_SNAP_DESTROY || cmd == BTRFS_IOC_SNAP_DESTROY_V2) {
+		if (btrfs_subvol(inode, &key) && bpf_map_lookup_elem(&protected_subvols, &key)) {
+			grant = bpf_task_storage_get(&destroy_grants, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+			if (grant)
+				*grant = (__u64)inode;
+		}
+		return 0;
+	}
 
 	// Most ioctls are not of interest: test cmd before reading memory
 	if (cmd != BTRFS_IOC_SUBVOL_SETFLAGS && !changes_files(cmd, compat) && !is_passthrough(cmd))
@@ -332,160 +370,116 @@ static int check_ioctl(struct file *file, unsigned int cmd, unsigned long arg, i
 	return 0;
 }
 
-SEC("lsm/file_ioctl")
-int BPF_PROG(guard_ioctl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+// The checks return 0 or -EPERM.  BPF_LSM_CGROUP programs return 1 to
+// allow and 0 to refuse
+static int verdict(int err)
 {
-	return ret ? ret : check_ioctl(file, cmd, arg, 0);
+	return err ? 0 : 1;
+}
+
+SEC("lsm_cgroup/file_ioctl")
+int BPF_PROG(guard_ioctl, struct file *file, unsigned int cmd, unsigned long arg)
+{
+	return verdict(check_ioctl(file, cmd, arg, 0));
 }
 
 // 32-bit processes use this hook (Linux 6.8 and later)
-SEC("lsm/file_ioctl_compat")
-int BPF_PROG(guard_ioctl_compat, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+SEC("lsm_cgroup/file_ioctl_compat")
+int BPF_PROG(guard_ioctl_compat, struct file *file, unsigned int cmd, unsigned long arg)
 {
-	return ret ? ret : check_ioctl(file, cmd, arg, 1);
+	return verdict(check_ioctl(file, cmd, arg, 1));
 }
 
-SEC("lsm/file_open")
-int BPF_PROG(guard_open, struct file *file, int ret)
+// Every write to an inode asks for write permission on it: open for
+// writing and truncate on a file or a block device, and create, link,
+// unlink and rename on the directory.  A hard link cannot leave its
+// btrfs subvolume, so the directory also tells the subvolume of the
+// linked inode
+SEC("lsm_cgroup/inode_permission")
+int BPF_PROG(guard_permission, struct inode *inode, int mask)
 {
-	struct inode *inode = file->f_inode;
-
-	if (ret != 0)
-		return ret;
-	if (!(file->f_mode & FMODE_WRITE))
-		return 0;
+	if (!(mask & (MAY_WRITE | MAY_APPEND)) || !inode)
+		return 1;
 	if ((inode->i_mode & S_IFMT) == S_IFBLK)
-		return check_dev(inode->i_rdev);
-	return check_write(inode, OP_OPEN);
+		return verdict(check_dev(inode->i_rdev));
+	if ((inode->i_mode & S_IFMT) == S_IFDIR && destroy_granted(inode))
+		return 1;
+	return verdict(check_write(inode, OP_WRITE));
 }
 
-SEC("lsm/inode_create")
-int BPF_PROG(guard_create, struct inode *dir, struct dentry *dentry, unsigned short mode, int ret)
+SEC("lsm_cgroup/inode_setattr")
+int BPF_PROG(guard_setattr, void *idmap, struct dentry *dentry, void *attr)
 {
-	return ret ? ret : check_write(dir, OP_CREATE);
-}
-
-SEC("lsm/inode_mkdir")
-int BPF_PROG(guard_mkdir, struct inode *dir, struct dentry *dentry, unsigned short mode, int ret)
-{
-	return ret ? ret : check_write(dir, OP_CREATE);
-}
-
-SEC("lsm/inode_mknod")
-int BPF_PROG(guard_mknod, struct inode *dir, struct dentry *dentry, unsigned short mode, unsigned int dev, int ret)
-{
-	return ret ? ret : check_write(dir, OP_CREATE);
-}
-
-SEC("lsm/inode_symlink")
-int BPF_PROG(guard_symlink, struct inode *dir, struct dentry *dentry, const char *old_name, int ret)
-{
-	return ret ? ret : check_write(dir, OP_CREATE);
-}
-
-// A new link changes the number of links of the inode too
-SEC("lsm/inode_link")
-int BPF_PROG(guard_link, struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry, int ret)
-{
-	if (ret)
-		return ret;
-	ret = check_write(dir, OP_LINK);
-	return ret ? ret : check_dentry(old_dentry, OP_LINK);
-}
-
-static int check_remove(struct inode *dir, struct dentry *dentry)
-{
-	int ret = check_write(dir, OP_UNLINK);
-
-	return ret ? ret : check_pins(dir, dentry);
-}
-
-SEC("lsm/inode_unlink")
-int BPF_PROG(guard_unlink, struct inode *dir, struct dentry *dentry, int ret)
-{
-	return ret ? ret : check_remove(dir, dentry);
-}
-
-SEC("lsm/inode_rmdir")
-int BPF_PROG(guard_rmdir, struct inode *dir, struct dentry *dentry, int ret)
-{
-	return ret ? ret : check_remove(dir, dentry);
-}
-
-SEC("lsm/inode_rename")
-int BPF_PROG(guard_rename, struct inode *old_dir, struct dentry *old_dentry,
-	     struct inode *new_dir, struct dentry *new_dentry, int ret)
-{
-	if (ret)
-		return ret;
-	if ((ret = check_write(old_dir, OP_RENAME)))
-		return ret;
-	if (new_dir != old_dir && (ret = check_write(new_dir, OP_RENAME)))
-		return ret;
-	if ((ret = check_pins(old_dir, old_dentry)))
-		return ret;
-	return check_pins(new_dir, new_dentry);
-}
-
-SEC("lsm/inode_setattr")
-int BPF_PROG(guard_setattr, void *idmap, struct dentry *dentry, void *attr, int ret)
-{
-	return ret ? ret : check_dentry(dentry, OP_SETATTR);
+	return verdict(check_dentry(dentry, OP_SETATTR));
 }
 
 // The file_setattr() syscall changes the inode flags without the
 // ioctls (Linux 6.17 and later).  The loader skips this program on
 // older kernels
-SEC("lsm/inode_file_setattr")
-int BPF_PROG(guard_file_setattr, struct dentry *dentry, void *fa, int ret)
+SEC("lsm_cgroup/inode_file_setattr")
+int BPF_PROG(guard_file_setattr, struct dentry *dentry, void *fa)
 {
-	return ret ? ret : check_dentry(dentry, OP_SETATTR);
+	return verdict(check_dentry(dentry, OP_SETATTR));
 }
 
-SEC("lsm/inode_setxattr")
+SEC("lsm_cgroup/inode_setxattr")
 int BPF_PROG(guard_setxattr, void *idmap, struct dentry *dentry, const char *name,
-	     const void *value, unsigned long size, int flags, int ret)
+	     const void *value, unsigned long size, int flags)
 {
-	return ret ? ret : check_dentry(dentry, OP_XATTR);
+	return verdict(check_dentry(dentry, OP_XATTR));
 }
 
-SEC("lsm/inode_removexattr")
-int BPF_PROG(guard_removexattr, void *idmap, struct dentry *dentry, const char *name, int ret)
+SEC("lsm_cgroup/inode_removexattr")
+int BPF_PROG(guard_removexattr, void *idmap, struct dentry *dentry, const char *name)
 {
-	return ret ? ret : check_dentry(dentry, OP_XATTR);
+	return verdict(check_dentry(dentry, OP_XATTR));
 }
 
-SEC("lsm/inode_set_acl")
-int BPF_PROG(guard_set_acl, void *idmap, struct dentry *dentry, const char *acl_name, void *kacl, int ret)
+SEC("lsm_cgroup/inode_set_acl")
+int BPF_PROG(guard_set_acl, void *idmap, struct dentry *dentry, const char *acl_name, void *kacl)
 {
-	return ret ? ret : check_dentry(dentry, OP_XATTR);
+	return verdict(check_dentry(dentry, OP_XATTR));
 }
 
-SEC("lsm/inode_remove_acl")
-int BPF_PROG(guard_remove_acl, void *idmap, struct dentry *dentry, const char *acl_name, int ret)
+SEC("lsm_cgroup/inode_remove_acl")
+int BPF_PROG(guard_remove_acl, void *idmap, struct dentry *dentry, const char *acl_name)
 {
-	return ret ? ret : check_dentry(dentry, OP_XATTR);
+	return verdict(check_dentry(dentry, OP_XATTR));
 }
 
-
-// Refuse to detach or replace a link, and to load programs that replace
-// the functions of other programs
-SEC("lsm/bpf")
-int BPF_PROG(guard_bpf, int cmd, union bpf_attr *attr, unsigned int size, _Bool kernel, int ret)
+// Self-protection: refuse to attach, replace or detach BPF_LSM_CGROUP
+// programs (BPF_PROG_ATTACH with BPF_F_REPLACE replaces a program), and
+// to load programs that replace the functions of other programs.  The
+// loader attaches this program last, after the others.  Other program
+// types and links stay allowed: systemd attaches cgroup programs for
+// IPAddressDeny= and DeviceAllow=
+SEC("lsm_cgroup/bpf")
+int BPF_PROG(guard_bpf, int cmd, union bpf_attr *attr, unsigned int size, _Bool kernel)
 {
-	__u32 prog_type = 0;
+	__u32 type = 0;
 
-	if (ret)
-		return ret;
-	if (cmd == BPF_PROG_LOAD) {
-		bpf_probe_read_kernel(&prog_type, sizeof(prog_type), &attr->prog_type);
-		if (prog_type != BPF_PROG_TYPE_EXT)
-			return 0;
-	} else if (cmd != BPF_LINK_DETACH && cmd != BPF_LINK_UPDATE) {
-		return 0;
+	switch (cmd) {
+	case BPF_PROG_LOAD:
+		bpf_probe_read_kernel(&type, sizeof(type), &attr->prog_type);
+		if (type != BPF_PROG_TYPE_EXT)
+			return 1;
+		break;
+	case BPF_PROG_ATTACH:
+	case BPF_PROG_DETACH:
+		bpf_probe_read_kernel(&type, sizeof(type), &attr->attach_type);
+		if (type != BPF_LSM_CGROUP)
+			return 1;
+		break;
+	case BPF_LINK_CREATE:
+		bpf_probe_read_kernel(&type, sizeof(type), &attr->link_create.attach_type);
+		if (type != BPF_LSM_CGROUP)
+			return 1;
+		break;
+	default:
+		return 1;
 	}
 	send_event(EVENT_GUARD, 0, GUARD_BPF_CMD, cmd, 1);
-	return -EPERM;
+	return 0;
 }
 
 char LICENSE[] SEC("license") = "GPL";
