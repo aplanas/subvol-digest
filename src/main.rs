@@ -44,10 +44,19 @@ struct Cli {
 
 /// Inode numbers of `dir` and everything in it, in the same subvolume.
 /// A nested subvolume has another device number, and is not followed.
+/// The digest leaves out an inode everywhere, so a file with more than
+/// one link (maybe outside `dir`) is refused.
 fn subtree_inodes(dir: &Path, dev: u64, inodes: &mut HashSet<u64>) -> std::io::Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if meta.dev() != dev {
         return Ok(());
+    }
+    if !meta.is_dir() && meta.nlink() > 1 {
+        return Err(std::io::Error::other(format!(
+            "{} has {} hard links: it cannot be excluded",
+            dir.display(),
+            meta.nlink()
+        )));
     }
     inodes.insert(meta.ino());
     if meta.is_dir() {
