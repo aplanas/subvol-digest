@@ -82,14 +82,24 @@
         the guard. Refusing only the attacks does not work: switch-root
         clones /sys (new mount ids), and moves and `pivot_root` change
         the tree too,
-  - [ ] keep the links alive without the mount tree: a small process
-        that holds the link fds, started in the initrd as a "root
-        storage daemon" (`@` in `argv[0]`, so systemd keeps it at
-        switch-root and shutdown), protected by the `task_kill` and
-        `ptrace` hooks. Check first: `cgroup.kill`, the OOM killer,
-        switch-root and shutdown,
+  - [x] keep the links alive with a protected process (decided not to
+        do it, 2026-12-03). A process that holds the link fds can be
+        protected from `kill()` and `pidfd_send_signal()` (`task_kill`
+        hook, in `check_kill_permission`), from `ptrace`,
+        `/proc/<pid>/mem` and `process_vm_writev` (`ptrace_access_check`
+        hook, in `mm_access`), and from the OOM killer
+        (`oom_score_adj = -1000`). But root can still kill it: write
+        its pid to the `cgroup.procs` of any child cgroup (no LSM hook
+        when a task changes cgroup), then write `cgroup.kill`.
+        `__cgroup_kill()` calls `send_sig()`, without
+        `check_kill_permission()`, so the `task_kill` hook is not
+        called (checked in Linux 7.3.3). Refusing writes to
+        `cgroup.procs` or `cgroup.kill` breaks systemd. So the process
+        has the same kind of hole as the bpffs, for more code,
   - [ ] upstream idea: BPF LSM links that cannot be detached until the
-        next boot, like lockdown. This is the real fix,
+        next boot, like lockdown. This is the real fix: without it,
+        every object that holds the links (a mount, a process) can be
+        destroyed by root in a way that has no LSM hook,
   - [ ] extend the events into the NvPCR.
 - [x] Check the digest of the base snapshot when a transaction starts
       (snapper plugin, `create-snapshot-post`). The expected digest of
