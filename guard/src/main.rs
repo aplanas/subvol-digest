@@ -17,7 +17,8 @@ use clap::Parser;
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
 use libbpf_rs::{MapCore, MapFlags, MapHandle, RingBufferBuilder};
 
-mod ioctl;
+#[path = "../../src/btrfs.rs"]
+mod btrfs;
 mod subvols;
 
 mod skel {
@@ -67,7 +68,6 @@ const EVENT_SETFLAGS: u32 = 1;
 const EVENT_BLKOPEN: u32 = 2;
 const EVENT_WRITE: u32 = 3;
 const EVENT_GUARD: u32 = 4;
-const SUBVOL_RDONLY: u64 = 1 << 1;
 
 /// Event sent by the BPF programs (struct event in guard.bpf.c)
 #[repr(C)]
@@ -98,10 +98,6 @@ impl SubvolKey {
         bytes[16..].copy_from_slice(&self.subvol.to_ne_bytes());
         bytes
     }
-
-    fn fsid_string(&self) -> String {
-        self.fsid.iter().map(|b| format!("{b:02x}")).collect()
-    }
 }
 
 /// fsid of the btrfs file system that contains `path`.  The kernel
@@ -109,28 +105,14 @@ impl SubvolKey {
 /// it.
 fn fsid(path: &Path) -> Result<[u8; 16], Box<dyn Error>> {
     let dir = File::open(path)?;
-    let mut args = [0u8; 1024];
-    let ret = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::FS_INFO as _, args.as_mut_ptr()) };
-    if ret < 0 {
-        return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()).into());
-    }
-    let mut fsid = [0u8; 16];
-    fsid.copy_from_slice(&args[16..32]);
-    Ok(fsid)
+    let info = btrfs::fs_info(dir.as_raw_fd()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(info.fsid)
 }
-
-const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
 
 /// Id of the subvolume whose root directory is `path`.
 fn subvol_id(path: &Path) -> Result<u64, Box<dyn Error>> {
     let dir = File::open(path)?;
-    let mut args = [0u64; 512];
-    args[1] = BTRFS_FIRST_FREE_OBJECTID;
-    let ret = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::INO_LOOKUP as _, args.as_mut_ptr()) };
-    if ret < 0 {
-        return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()).into());
-    }
-    Ok(args[0])
+    Ok(btrfs::subvol_tree_id(dir.as_raw_fd()).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
 /// Map key of the subvolume whose root directory is `path`.
@@ -147,10 +129,17 @@ fn device_id(path: &Path) -> Result<u32, Box<dyn Error>> {
     if !meta.file_type().is_block_device() {
         return Err(format!("{}: not a block device", path.display()).into());
     }
-    let rdev = meta.rdev();
-    let major = libc::major(rdev);
-    let minor = libc::minor(rdev);
-    Ok((major << 20) | minor)
+    Ok(kernel_dev(meta.rdev()))
+}
+
+/// The kernel encoding of a dev_t (MKDEV), as the BPF programs see it.
+fn kernel_dev(dev: u64) -> u32 {
+    (libc::major(dev) << 20) | libc::minor(dev)
+}
+
+/// "major:minor" of a kernel dev_t.
+fn dev_name(dev: u32) -> String {
+    format!("{}:{}", dev >> 20, dev & 0xfffff)
 }
 
 /// Block device mounted on `mount_point`, from /proc/self/mountinfo.
@@ -259,7 +248,7 @@ fn print_event(data: &[u8]) -> i32 {
 
     match event.kind {
         EVENT_SETFLAGS => {
-            let ro = event.flags & SUBVOL_RDONLY != 0;
+            let ro = event.flags & btrfs::SUBVOL_RDONLY != 0;
             println!(
                 "{result}: set ro={ro} on subvolume {} by {comm} ({})",
                 event.subvol, event.pid
@@ -267,22 +256,23 @@ fn print_event(data: &[u8]) -> i32 {
         }
         EVENT_BLKOPEN => {
             println!(
-                "{result}: open block device {}:{} for writing by {comm} ({})",
-                event.dev >> 20,
-                event.dev & 0xfffff,
+                "{result}: open block device {} for writing by {comm} ({})",
+                dev_name(event.dev),
                 event.pid
             );
         }
         EVENT_WRITE => {
+            // Keep in sync with OP_* in guard.bpf.c
             let op = match event.flags {
-                1 => "open for writing",
-                2 => "create",
-                3 => "link",
-                4 => "unlink",
-                5 => "rename",
-                6 => "change attributes",
-                7 => "change extended attributes",
-                _ => "change",
+                1 => "open for writing".to_string(),
+                2 => "create".to_string(),
+                3 => "link".to_string(),
+                4 => "unlink".to_string(),
+                5 => "rename".to_string(),
+                6 => "change attributes".to_string(),
+                7 => "change extended attributes".to_string(),
+                8 => format!("ioctl {:#x}", event.dev),
+                _ => "change".to_string(),
             };
             println!(
                 "{result}: {op} in subvolume {} by {comm} ({})",
@@ -325,25 +315,20 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
 
         // The snapshots older than the booted one, and their /etc.  The
         // newer snapshots are not protected: a transaction writes them
-        let mut ids: Vec<&u64> = paths.keys().collect();
-        ids.sort();
-        match booted {
-            Some(booted) => {
-                for id in ids {
-                    let path = &paths[id];
-                    let (number, etc) = match path.strip_suffix("/etc") {
-                        Some(snapshot) => (subvols::snapshot_number(snapshot), true),
-                        None => (subvols::snapshot_number(path), false),
-                    };
-                    let older = number.is_some_and(|n| n < booted);
-                    if older && ((etc && cli.etc) || (!etc && cli.root)) {
-                        protected.push((key(*id), path.clone()));
-                    }
+        if let Some(booted) = booted {
+            for (&id, path) in &paths {
+                let (snapshot, wanted) = match path.strip_suffix("/etc") {
+                    Some(snapshot) => (snapshot, cli.etc),
+                    None => (path.as_str(), cli.root),
+                };
+                if wanted && subvols::snapshot_number(snapshot).is_some_and(|n| n < booted) {
+                    protected.push((key(id), path.clone()));
                 }
             }
-            None => eprintln!(
+        } else {
+            eprintln!(
                 "warning: {booted_path} is not a snapshot, the older snapshots are not protected"
-            ),
+            );
         }
     }
     if cli.root_devices {
@@ -360,39 +345,31 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
 
     let mut object = MaybeUninit::uninit();
     let skel = GuardSkelBuilder::default().open(&mut object)?.load()?;
+    let add = |map: &dyn MapCore, key: &[u8]| map.update(key, &[1], MapFlags::ANY);
 
     for (key, label) in &readonly {
-        skel.maps
-            .readonly_subvols
-            .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
-        skel.maps
-            .protected_subvols
-            .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
+        add(&skel.maps.readonly_subvols, &key.to_bytes())?;
+        add(&skel.maps.protected_subvols, &key.to_bytes())?;
         println!(
             "keep read-only subvolume {} of {} ({label})",
             key.subvol,
-            key.fsid_string()
+            hex(&key.fsid)
         );
     }
     for (key, label) in &protected {
-        skel.maps
-            .protected_subvols
-            .update(&key.to_bytes(), &[1], MapFlags::ANY)?;
+        add(&skel.maps.protected_subvols, &key.to_bytes())?;
         println!(
             "protect files of subvolume {} of {} ({label})",
             key.subvol,
-            key.fsid_string()
+            hex(&key.fsid)
         );
     }
     for path in &devices {
         let dev = device_id(path)?;
-        skel.maps
-            .protected_devs
-            .update(&dev.to_ne_bytes(), &[1], MapFlags::ANY)?;
+        add(&skel.maps.protected_devs, &dev.to_ne_bytes())?;
         println!(
-            "protect block device {}:{} ({})",
-            dev >> 20,
-            dev & 0xfffff,
+            "protect block device {} ({})",
+            dev_name(dev),
             path.display()
         );
     }
@@ -402,16 +379,13 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = &cli.pin {
         fs::create_dir_all(dir)?;
         let meta = fs::metadata(dir)?;
-        let dev = (libc::major(meta.dev()) << 20) | libc::minor(meta.dev());
+        let dev = kernel_dev(meta.dev());
+        // struct guard_dir in guard.bpf.c: dev, padding, ino
         let mut guard_dir = [0u8; 16];
         guard_dir[..4].copy_from_slice(&dev.to_ne_bytes());
         guard_dir[8..].copy_from_slice(&meta.ino().to_ne_bytes());
-        skel.maps
-            .guard_dirs
-            .update(&guard_dir, &[1], MapFlags::ANY)?;
-        skel.maps
-            .guard_fs
-            .update(&dev.to_ne_bytes(), &[1], MapFlags::ANY)?;
+        add(&skel.maps.guard_dirs, &guard_dir)?;
+        add(&skel.maps.guard_fs, &dev.to_ne_bytes())?;
     }
 
     // Nothing can change the maps from userspace anymore

@@ -2,10 +2,15 @@
 //! information.  Layouts follow include/uapi/linux/btrfs.h and
 //! btrfs_tree.h.  Ioctl structures are in CPU order, item payloads
 //! returned by the tree search are on-disk (little endian).
+//!
+//! subvol-guard uses this file too, and each program uses only a part.
+#![allow(dead_code)]
 
 use std::io;
 use std::os::fd::RawFd;
 
+pub const ROOT_TREE_OBJECTID: u64 = 1;
+pub const FS_TREE_OBJECTID: u64 = 5;
 pub const FIRST_FREE_OBJECTID: u64 = 256;
 pub const CSUM_TREE_OBJECTID: u64 = 7;
 pub const EXTENT_CSUM_OBJECTID: u64 = -10i64 as u64;
@@ -19,6 +24,7 @@ pub const DIR_ITEM_KEY: u32 = 84;
 pub const DIR_INDEX_KEY: u32 = 96;
 pub const EXTENT_DATA_KEY: u32 = 108;
 pub const EXTENT_CSUM_KEY: u32 = 128;
+pub const ROOT_BACKREF_KEY: u32 = 144;
 
 pub const FILE_EXTENT_INLINE: u8 = 0;
 pub const FILE_EXTENT_PREALLOC: u8 = 2;
@@ -30,7 +36,7 @@ pub const CSUM_TYPE_XXHASH: u16 = 1;
 pub const CSUM_TYPE_SHA256: u16 = 2;
 pub const CSUM_TYPE_BLAKE2: u16 = 3;
 
-const SUBVOL_RDONLY: u64 = 1 << 1;
+pub const SUBVOL_RDONLY: u64 = 1 << 1;
 const FS_INFO_FLAG_CSUM_INFO: u64 = 1 << 0;
 
 #[cfg(any(
@@ -184,7 +190,7 @@ impl TreeSearch {
     {
         let mut cur = min;
         loop {
-            let args = self.buf.as_mut_ptr() as *mut SearchArgsV2;
+            let args = self.buf.as_mut_ptr().cast::<SearchArgsV2>();
             unsafe {
                 (*args).key = SearchKey {
                     tree_id,
@@ -210,7 +216,7 @@ impl TreeSearch {
             }
             let buf = unsafe {
                 std::slice::from_raw_parts(
-                    (self.buf.as_ptr() as *const u8).add(SEARCH_ARGS_V2_SIZE),
+                    self.buf.as_ptr().cast::<u8>().add(SEARCH_ARGS_V2_SIZE),
                     SEARCH_BUF_SIZE,
                 )
             };
@@ -244,6 +250,7 @@ impl TreeSearch {
 }
 
 pub struct FsInfo {
+    pub fsid: [u8; 16],
     pub nodesize: u32,
     pub sectorsize: u32,
     pub csum_type: u16,
@@ -254,8 +261,9 @@ pub fn fs_info(fd: RawFd) -> io::Result<FsInfo> {
     let mut args = [0u64; 128];
     args[6] = FS_INFO_FLAG_CSUM_INFO;
     ioctl(fd, IOC_FS_INFO, args.as_mut_ptr())?;
-    let b: &[u8] = unsafe { std::slice::from_raw_parts(args.as_ptr() as *const u8, 1024) };
+    let b: &[u8] = unsafe { std::slice::from_raw_parts(args.as_ptr().cast::<u8>(), 1024) };
     let mut info = FsInfo {
+        fsid: b[16..32].try_into().unwrap(),
         nodesize: ne_u32(b, 32),
         sectorsize: ne_u32(b, 36),
         csum_type: u16::from_ne_bytes([b[44], b[45]]),
@@ -270,17 +278,28 @@ pub fn fs_info(fd: RawFd) -> io::Result<FsInfo> {
     Ok(info)
 }
 
+/// BTRFS_IOC_INO_LOOKUP: the tree id, and the path of the inode
+/// `objectid` inside the tree `tree` (0 is the tree of the open file).
+/// The path of a directory ends with "/", and the path of the root
+/// directory is empty.
+pub fn ino_lookup(fd: RawFd, tree: u64, objectid: u64) -> io::Result<(u64, String)> {
+    let mut args = [0u64; 512];
+    args[0] = tree;
+    args[1] = objectid;
+    ioctl(fd, IOC_INO_LOOKUP, args.as_mut_ptr())?;
+    let b: &[u8] = unsafe { std::slice::from_raw_parts(args.as_ptr().cast::<u8>().add(16), 4080) };
+    let len = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    Ok((args[0], String::from_utf8_lossy(&b[..len]).into_owned()))
+}
+
 /// Tree id of the subvolume that contains the open file.
 pub fn subvol_tree_id(fd: RawFd) -> io::Result<u64> {
-    let mut args = [0u64; 512];
-    args[1] = FIRST_FREE_OBJECTID;
-    ioctl(fd, IOC_INO_LOOKUP, args.as_mut_ptr())?;
-    Ok(args[0])
+    Ok(ino_lookup(fd, 0, FIRST_FREE_OBJECTID)?.0)
 }
 
 pub fn subvol_readonly(fd: RawFd) -> io::Result<bool> {
     let mut flags = 0u64;
-    ioctl(fd, IOC_SUBVOL_GETFLAGS, &mut flags)?;
+    ioctl(fd, IOC_SUBVOL_GETFLAGS, &raw mut flags)?;
     Ok(flags & SUBVOL_RDONLY != 0)
 }
 
