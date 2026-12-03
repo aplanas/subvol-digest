@@ -287,3 +287,11 @@ recover:
 - With the `snapshots` level, root can write to the LUKS partition.
   Without the volume key the data is garbage, and btrfs refuses to read
   it.
+- While the guard runs, nobody can detach or replace any BPF link on
+  the system, and nobody can load `BPF_PROG_TYPE_EXT` programs. The
+  guard cannot tell its own links from the others.
+- Root can use a protected file as the destination of a dedupe
+  (`FIDEDUPERANGE`). The data cannot change (dedupe only shares the
+  same data), but the extents can, and then the next boot check fails.
+- The `devices` level does not cover the SCSI and NVMe character
+  devices (`/dev/sg*`, `/dev/ng*`), that can also write to a disk.

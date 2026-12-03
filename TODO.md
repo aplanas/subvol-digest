@@ -136,8 +136,11 @@ Notes:
 
 Open points:
 
-- [ ] Present both versions to the transactional-update and MicroOS
-      maintainers.
+- [x] Present both versions to the transactional-update and MicroOS
+      maintainers (waiting for review):
+  - transactional-update: https://github.com/openSUSE/transactional-update/pull/186
+  - microos-tools: https://github.com/openSUSE/microos-tools/pull/68
+  - microos-tools: https://github.com/openSUSE/microos-tools/pull/69
 - [ ] First boot of an image: set the labels when KIWI builds it.
 
 ## Without FDE
