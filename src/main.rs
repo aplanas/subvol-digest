@@ -72,7 +72,8 @@ fn run(cli: &Cli) -> Result<bool, String> {
 
     let dir = File::open(&cli.path).map_err(fail)?;
     let fd = dir.as_raw_fd();
-    if dir.metadata().map_err(fail)?.ino() != btrfs::FIRST_FREE_OBJECTID {
+    let meta = dir.metadata().map_err(fail)?;
+    if meta.ino() != btrfs::FIRST_FREE_OBJECTID {
         return Err(format!("{}: not the root of a btrfs subvolume", cli.path.display()));
     }
 
@@ -92,7 +93,7 @@ fn run(cli: &Cli) -> Result<bool, String> {
     }
 
     let mut excluded = HashSet::new();
-    let dev = dir.metadata().map_err(fail)?.dev();
+    let dev = meta.dev();
     for path in &cli.exclude {
         let full = cli.path.join(path);
         if full.exists() {
@@ -109,6 +110,7 @@ fn run(cli: &Cli) -> Result<bool, String> {
         eprintln!("checksum:        {csum} ({} bytes / {} bytes sector)", info.csum_size, info.sectorsize);
         eprintln!("items:           {}", stats.items);
         eprintln!("inodes:          {}", stats.inodes);
+        eprintln!("other items:     {}", stats.other_items);
         eprintln!("extents:         {} ({} inline)", stats.extents, stats.inline_extents);
         eprintln!("data covered:    {} bytes", stats.data_bytes);
         eprintln!("checksums read:  {} bytes", stats.csum_bytes);

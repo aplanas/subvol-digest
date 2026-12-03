@@ -223,6 +223,9 @@ struct Walker {
     inode_flags: u64,
     // Inodes left out of the digest (--exclude)
     excluded: HashSet<u64>,
+    // Kept entries of the current directory item: (start, end of the
+    // name).  Reused, to avoid an allocation per item
+    dir_entries: Vec<(usize, usize)>,
 }
 
 impl Walker {
@@ -317,7 +320,8 @@ impl Walker {
         // collide.  Everything but the transid is significant: the
         // location decides which inode (or subvolume) a lookup reaches.
         let d = item.data;
-        let mut entries = Vec::new();
+        let mut entries = std::mem::take(&mut self.dir_entries);
+        entries.clear();
         let mut pos = 0;
         while pos < d.len() {
             if pos + DIR_ITEM_SIZE > d.len() {
@@ -333,28 +337,29 @@ impl Walker {
             let location = le_u64(d, pos);
             let to_inode = u32::from(d[pos + 8]) == btrfs::INODE_ITEM_KEY;
             if !(to_inode && self.excluded.contains(&location)) {
-                entries.push((pos, name_len));
+                entries.push((pos, pos + DIR_ITEM_SIZE + name_len));
             }
             pos = end;
         }
         // Nothing left: leave out the item, so the digest does not
         // depend on the excluded directory
         if entries.is_empty() {
+            self.dir_entries = entries;
             return Ok(());
         }
 
         self.stream.key(b'D', &item.key);
-        for (pos, name_len) in entries {
+        for &(pos, name_end) in &entries {
             let data_len = le_u16(d, pos + 25) as usize;
-            let payload = &d[pos + DIR_ITEM_SIZE..pos + DIR_ITEM_SIZE + name_len + data_len];
             let s = &mut self.stream;
             s.u64(le_u64(d, pos)); // location objectid
             s.u8(d[pos + 8]); // location type
             s.u64(le_u64(d, pos + 9)); // location offset
             s.u8(d[pos + 29]); // file type
-            s.bytes(&payload[..name_len]);
-            s.bytes(&payload[name_len..]); // xattr value
+            s.bytes(&d[pos + DIR_ITEM_SIZE..name_end]);
+            s.bytes(&d[name_end..name_end + data_len]); // xattr value
         }
+        self.dir_entries = entries;
         Ok(())
     }
 
@@ -447,6 +452,7 @@ pub fn digest(
         inode: 0,
         inode_flags: 0,
         excluded,
+        dir_entries: Vec::new(),
     };
     walker.stream.bytes(FORMAT);
     walker.stream.u16(info.csum_type);
