@@ -289,7 +289,6 @@ fn print_event(data: &[u8]) -> i32 {
         EVENT_GUARD => {
             let what = match event.flags {
                 1 => "remove or rename the pinned links".to_string(),
-                2 => "unmount the bpffs of the pinned links".to_string(),
                 3 => format!("bpf command {}", event.dev),
                 _ => "change the guard".to_string(),
             };
@@ -387,8 +386,10 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         );
     }
 
-    // Self-protection: the directory of the pinned links, and its bpffs,
-    // cannot be removed or unmounted
+    // Self-protection: the pinned links, and their directory, cannot be
+    // removed or renamed.  Unmounting the bpffs is allowed: the mount
+    // tree changes too often (switch-root, transactions) to tell an
+    // attack from a normal unmount
     if let Some(dir) = &cli.pin {
         fs::create_dir_all(dir)?;
         let meta = fs::metadata(dir)?;
@@ -398,7 +399,6 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         guard_dir[..4].copy_from_slice(&dev.to_ne_bytes());
         guard_dir[8..].copy_from_slice(&meta.ino().to_ne_bytes());
         add(&skel.maps.guard_dirs, &guard_dir)?;
-        add(&skel.maps.guard_fs, &dev.to_ne_bytes())?;
     }
 
     // Nothing can change the maps from userspace anymore
@@ -407,7 +407,6 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         &skel.maps.protected_subvols,
         &skel.maps.protected_devs,
         &skel.maps.guard_dirs,
-        &skel.maps.guard_fs,
     ] {
         MapHandle::try_from(map)?.freeze()?;
     }

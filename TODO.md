@@ -73,9 +73,23 @@
         (`dracut/96subvol-guard`, `--sysroot`, `--pin`): the pinned
         links stay after switch-root, with no process. Tested on .212,
   - [x] protect itself: the maps are frozen, and it refuses to remove
-        or rename its pins, unmount their bpffs, detach or replace a
-        link, and load `BPF_PROG_TYPE_EXT` programs. A new version
-        takes effect only after a reboot. Tested on .212,
+        or rename its pins, detach or replace a link, and load
+        `BPF_PROG_TYPE_EXT` programs. A new version takes effect only
+        after a reboot. Tested on .212,
+  - [x] allow unmounting its bpffs (0.1.1). 0.1.0 refused every
+        unmount of it, so every transaction left its mounts behind
+        (tukit bind-mounts /sys), and `umount -l /sys` still removed
+        the guard. Refusing only the attacks does not work: switch-root
+        clones /sys (new mount ids), and moves and `pivot_root` change
+        the tree too,
+  - [ ] keep the links alive without the mount tree: a small process
+        that holds the link fds, started in the initrd as a "root
+        storage daemon" (`@` in `argv[0]`, so systemd keeps it at
+        switch-root and shutdown), protected by the `task_kill` and
+        `ptrace` hooks. Check first: `cgroup.kill`, the OOM killer,
+        switch-root and shutdown,
+  - [ ] upstream idea: BPF LSM links that cannot be detached until the
+        next boot, like lockdown. This is the real fix,
   - [ ] extend the events into the NvPCR.
 - [x] Check the digest of the base snapshot when a transaction starts
       (snapper plugin, `create-snapshot-post`). The expected digest of

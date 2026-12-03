@@ -10,10 +10,12 @@
 //   rename, attributes and extended attributes).  This protects the
 //   /etc of the older snapshots, that are writable subvolumes.
 // - Self-protection: refuse to remove the pinned links (unlink, rename
-//   or rmdir in their bpffs directory), to unmount that bpffs, to
-//   detach or replace a link, and to load programs that replace the
-//   functions of other programs (BPF_PROG_TYPE_EXT).  The maps are
-//   frozen by the loader, so they cannot change from userspace.
+//   or rmdir in their bpffs directory), to detach or replace a link,
+//   and to load programs that replace the functions of other programs
+//   (BPF_PROG_TYPE_EXT).  The maps are frozen by the loader, so they
+//   cannot change from userspace.  Unmounting the bpffs is allowed:
+//   the mount tree changes too often (switch-root clones /sys, and
+//   transactions make copies) to tell an attack from a normal unmount.
 //
 // The kernel types are declared here with only the fields we read.
 // CO-RE fixes their offsets for the running kernel, so the program does
@@ -58,7 +60,6 @@
 
 // Keep in sync with print_event in main.rs
 #define GUARD_PIN 1
-#define GUARD_UMOUNT 2
 #define GUARD_BPF_CMD 3
 
 typedef struct {
@@ -69,10 +70,6 @@ struct super_block {
 	unsigned int s_dev;
 	unsigned long s_magic;
 	uuid_t s_uuid;	/* btrfs copies its fsid here */
-} __attribute__((preserve_access_index));
-
-struct vfsmount {
-	struct super_block *mnt_sb;
 } __attribute__((preserve_access_index));
 
 struct inode {
@@ -164,13 +161,6 @@ struct {
 	__type(value, __u8);
 } guard_dirs SEC(".maps");
 
-// The bpffs of the pinned links, as kernel dev_t
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4);
-	__type(key, __u32);
-	__type(value, __u8);
-} guard_fs SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -477,24 +467,6 @@ int BPF_PROG(guard_remove_acl, void *idmap, struct dentry *dentry, const char *a
 	return ret ? ret : check_dentry(dentry, OP_XATTR);
 }
 
-// Refuse to unmount the bpffs of the pinned links: it drops the links
-SEC("lsm/sb_umount")
-int BPF_PROG(guard_umount, struct vfsmount *mnt, int flags, int ret)
-{
-	struct super_block *sb;
-	__u32 dev;
-
-	if (ret)
-		return ret;
-	sb = BPF_CORE_READ(mnt, mnt_sb);
-	if (!sb || BPF_CORE_READ(sb, s_magic) != BPF_FS_MAGIC)
-		return 0;
-	dev = BPF_CORE_READ(sb, s_dev);
-	if (!bpf_map_lookup_elem(&guard_fs, &dev))
-		return 0;
-	send_event(EVENT_GUARD, 0, GUARD_UMOUNT, dev, 1);
-	return -EPERM;
-}
 
 // Refuse to detach or replace a link, and to load programs that replace
 // the functions of other programs

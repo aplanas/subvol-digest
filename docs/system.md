@@ -43,6 +43,8 @@ subvol-digest trusts:
   snapshot.
 - The kernel. A compromised kernel can remove the guard and change the
   snapshots. The boot check finds the change at the next boot.
+- Root, against the guard. Root can remove the guard by unmounting the
+  BPF file system. The boot check finds a change at the next boot.
 - The boot chain: FDE with a TPM, or Secure Boot with a UKI. Without
   them, an attacker can change the expected digest or the initrd.
 
@@ -151,7 +153,12 @@ The snapshots newer than the booted one are not protected: a
 transaction writes them. The `/etc` of the booted snapshot is not
 protected: it is the `/etc` of the running system.
 
-The guard protects itself. Nobody can remove it until the next boot.
+The guard protects itself in part: nobody can remove its pinned links,
+detach them, or replace its programs. But root can remove it by
+unmounting the BPF file system (`/sys/fs/bpf`, or `/sys`). Then the
+snapshots can change, and the boot check finds the change at the next
+boot. The guard makes changes harder; the boot check is what enforces
+the protection.
 
 ## Guard levels
 
@@ -293,8 +300,8 @@ the command line cannot be edited.
 
 ### Update the guard
 
-A new version of the guard is active after the next boot. The running
-guard cannot be removed.
+A new version of the guard is active after the next boot. The update
+rebuilds the initrd, where the guard starts.
 
 ### When the boot check fails
 
@@ -346,6 +353,10 @@ recover:
 - With the `snapshots` level, root can write to the LUKS partition.
   Without the volume key the data is garbage, and btrfs refuses to read
   it.
+- Root can remove the guard by unmounting the BPF file system
+  (`/sys/fs/bpf`, or `/sys` with `umount -l`). The kernel has no way to
+  attach a BPF LSM program for good, and the mount tree changes too
+  often (switch-root, transactions) to refuse only the attacks.
 - While the guard runs, nobody can detach or replace any BPF link on
   the system, and nobody can load `BPF_PROG_TYPE_EXT` programs. The
   guard cannot tell its own links from the others.
