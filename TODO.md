@@ -239,3 +239,87 @@ Open points:
   (HMAC, with a key sealed in the TPM). The snapper plugin needs the
   key during the transaction, so root can use it too. The signed UKI
   gives the same protection with existing tools.
+
+### Without FDE and without Secure Boot (2026-12-03)
+
+The goal: detect that a snapshot was modified, ideally without the
+user (TOTP) and without a server (attestation). Without Secure Boot,
+nothing can stop a modified system from booting: the firmware runs
+whatever is on the disk. What can be detected locally depends on what
+the attacker changes:
+
+| Attacker changes | Detected locally? | How |
+|---|---|---|
+| The snapshot only | Yes | The check, with the expected digest in an NV index |
+| The boot chain, for one boot | Yes, at the next legitimate boot | A gap in the TPM `resetCount` |
+| The boot chain, for good | No | Only the user (TOTP), a server, or Secure Boot |
+
+In the last case every boot runs the code of the attacker, and the
+legitimate check never runs again. The TPM records the change in the
+PCRs, but it does not act by itself: something outside the code of the
+attacker must ask it. This is a limit by definition, not a missing
+tool: code that the attacker controls cannot report on itself.
+
+After a legitimate boot (the check passed), the guard enforces the
+protection at runtime, and root cannot remove it until the next boot.
+So: detection at boot, enforcement after it.
+
+- [ ] Expected digest in a TPM NV index, not on the command line (the
+      command line can be changed offline without FDE or Secure Boot).
+      A sealed blob is not enough: anybody with the TPM can seal any
+      value with any policy, so an attacker can seal their own digest
+      with the legitimate policy. Instead:
+      - an NV index that can be written only under a policy bound to
+        the PCRs of the legitimate system (and `NV_Write`): the
+        running system writes it in a transaction, a system booted by
+        the attacker cannot,
+      - a TPM NV counter against rollback (an old digest with an old
+        snapshot),
+      - the next boot has other PCRs (new digest, maybe new kernel):
+        reading needs authorized (signed) policies, like the ones of
+        sdbootutil and pcrlock. First experiment: can this be built
+        with these tools?
+- [ ] Detect a boot of other code between two legitimate boots: the
+      TPM increments `resetCount` (in its clock info) at every boot,
+      and software cannot set it back. At every legitimate boot, the
+      initrd records the value in an NV index that only the legitimate
+      system can write. If the next legitimate boot sees a jump of
+      more than one, another boot happened in between. A failed boot
+      makes a gap too: decide how to tell them apart (for example, the
+      record is written early, and an alarm needs a boot with
+      unexpected PCRs, seen in the event log).
+- [ ] Optional, for a boot chain changed for good: TOTP code at boot
+      (like tpm2-totp, anti evil maid): a TOTP seed
+      sealed with a policy on the expected kernel (PCR 4) and initrd
+      (PCR 9), and on a "verified" measurement that the initrd extends
+      after a successful check. The boot shows the code, and the user
+      compares it with a phone. A modified boot chain, or a modified
+      snapshot, shows no valid code. The seed is a systemd credential
+      (`systemd-creds`), decrypted only in memory.
+- [ ] Optional, for a boot chain changed for good: remote
+      attestation, a TPM quote of the PCRs and of the NvPCR
+      `subvol` (the initrd already measures the digest), checked by a
+      server, for example Keylime.
+- [ ] Check whether TPM policies can use an NvPCR (PolicyNV), to bind
+      the TOTP seed directly to the measured digest.
+- Considered: hide a small part of the disk (superblock, partition
+  table, a header), released by the TPM only to a good boot and put
+  back in memory by the initrd, so that the boot cannot continue
+  without it. It is obscurity, not a secret: every filesystem can be
+  rebuilt without it. btrfs has superblock mirrors (64 MiB, 256 GiB),
+  and its tree blocks carry fsid, address, generation and level
+  (`btrfs rescue chunk-recover`, `btrfs-find-root`); ext2/3/4 has
+  backup superblocks (`e2fsck -b`); XFS has a copy in each allocation
+  group; a partition table has a backup or can be found by signatures
+  (`testdisk`). The attacker rebuilds it once, offline, and then boots
+  a modified initrd. Keyed checksums (authenticated btrfs) do not help
+  either: a patched kernel skips the check, and the data is readable
+  without the key. Rule: a check that runs in code the attacker
+  controls can be skipped; only a secret forces the boot to cooperate,
+  and only if it protects data that cannot be rebuilt (in practice,
+  encryption).
+- Considered, not the goal: release other secrets of the machine only
+  after the check (SSH host keys, VPN credentials, the key of a
+  dm-integrity `/var`), or put `/etc`, `/var` and `/home` on a
+  separate encrypted volume. They protect the secrets or the data of
+  the machine, not the snapshot.
