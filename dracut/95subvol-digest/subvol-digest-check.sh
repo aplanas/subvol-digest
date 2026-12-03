@@ -40,6 +40,14 @@ for word in $(cat /proc/cmdline); do
     esac
 done
 
+# Extend the NvPCR "subvol".  Without it (no TPM, or no NvPCR support)
+# the boot goes on
+extend() {
+    if ! /usr/lib/systemd/systemd-pcrextend --graceful --nvpcr=subvol "$1"; then
+        echo "Cannot extend the NvPCR subvol"
+    fi
+}
+
 # Without an expected digest it only measures, and a failure (for
 # example, a filesystem with crc32c checksums) must not stop the boot
 # shellcheck disable=SC2086
@@ -52,28 +60,23 @@ if ! digest="$(subvol-digest $options /sysroot)"; then
 fi
 echo "Root subvolume digest: $digest"
 
-if ! /usr/lib/systemd/systemd-pcrextend --graceful --nvpcr=subvol "subvol-digest:$digest"; then
-    echo "Cannot extend the NvPCR subvol"
-fi
+extend "subvol-digest:$digest"
 
 # Measure the /etc of the snapshot too (only measure: /etc is writable).
 # On the first boot it runs before the /etc of the parent is merged, so
 # it records the /etc of the transaction.  On the next boots it records
 # the /etc as it was at the last shutdown.  The last record of a snapshot
-# is the state of its /etc when it stopped being the booted one.
+# is the state of its /etc when it stopped being the booted one.  The
+# digest leaves out kernel/cmdline.d, where the snapper plugin writes
+# subvol.digest.etc (the /etc of the transaction)
 # shellcheck disable=SC2086
-# The digest leaves out kernel/cmdline.d, where the snapper plugin
-# writes subvol.digest.etc (the /etc of the transaction).  Only a
-# record: /etc changes after the first boot
 if etc_digest="$(subvol-digest $options --exclude kernel/cmdline.d /sysroot/etc 2>/dev/null)"; then
     if [ -n "$expected_etc" ]; then
         echo "/etc digest: $etc_digest (the /etc of the transaction, valid until the first boot: $expected_etc)"
     else
         echo "/etc digest: $etc_digest"
     fi
-    if ! /usr/lib/systemd/systemd-pcrextend --graceful --nvpcr=subvol "subvol-digest-etc:$etc_digest"; then
-        echo "Cannot extend the NvPCR subvol"
-    fi
+    extend "subvol-digest-etc:$etc_digest"
 fi
 
 if [ -n "$expected" ] && [ "$expected" != "$digest" ]; then

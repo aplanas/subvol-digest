@@ -60,6 +60,12 @@ OPTIONS=
 # shellcheck source=/dev/null
 [ ! -e "$CONFIG" ] || . "$CONFIG"
 
+# OPTIONS is a list of words
+# shellcheck disable=SC2086
+subvol_digest() {
+    /usr/bin/subvol-digest $OPTIONS "$@"
+}
+
 # Number of a snapshot from its path ".../.snapshots/<N>/snapshot"
 snapshot_number() {
     echo "$1" | sed -n 's|.*\.snapshots/\([0-9]*\)/snapshot$|\1|p'
@@ -97,8 +103,7 @@ check_base() {
         return 0
     fi
 
-    # shellcheck disable=SC2086
-    actual="$(/usr/bin/subvol-digest $OPTIONS "/.snapshots/$parent/snapshot")" ||
+    actual="$(subvol_digest "/.snapshots/$parent/snapshot")" ||
         fail "cannot compute the digest of the base snapshot $parent"
     [ "$actual" = "$expected" ] ||
         fail "the base snapshot $parent was modified: its digest is not $expected"
@@ -121,16 +126,14 @@ case "$ro" in
     *) fail "unknown ro property: $ro" ;;
 esac
 
-# shellcheck disable=SC2086
-digest="$(/usr/bin/subvol-digest $OPTIONS "$snapshot")" || fail "cannot compute the digest"
+digest="$(subvol_digest "$snapshot")" || fail "cannot compute the digest"
 
 # The digest of /etc leaves out the directory of the drop-in, so the
 # drop-in can have it.  Create the directory first: creating it later
 # would change /etc.  Only a record: the initrd measures /etc on the
 # first boot and compares, but /etc changes after that boot
 mkdir -p "${dropin%/*}" || fail "cannot create ${dropin%/*}"
-# shellcheck disable=SC2086
-etc_digest="$(/usr/bin/subvol-digest $OPTIONS --exclude kernel/cmdline.d "$snapshot/etc" 2>/dev/null)" ||
+etc_digest="$(subvol_digest --exclude kernel/cmdline.d "$snapshot/etc" 2>/dev/null)" ||
     fail "cannot compute the digest of /etc"
 {
     echo "subvol.digest=$digest"
