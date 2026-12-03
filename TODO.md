@@ -119,6 +119,15 @@
         directory and only in an ioctl system call. Every ioctl drops
         the grant first. Tested on MicroOS: snapper delete works, a grant
         left by a failed delete cannot be used by `unlinkat()`,
+  - [ ] work with `lockdown=confidentiality`. Today the guard needs
+        `lockdown=integrity` or less, because it reads kernel memory with
+        `bpf_probe_read_kernel()` (`BPF_CORE_READ`, `bpf_core_read`), that
+        `confidentiality` refuses. With `integrity`, root can read the
+        LUKS volume key from kernel memory (`/proc/kcore`, BPF), and then
+        write valid sectors offline, also with LUKS2 `--integrity`. Try
+        direct BTF access (`file->f_inode`) instead of the helpers: the
+        verifier turns it into checked loads, that lockdown may not
+        block. Check also `bpf_probe_read_user()` in the SETFLAGS event,
   - [ ] upstream idea: raise `CGROUP_LSM_NUM`, or make it a config
         option. With more hooks, the guard can drop `inode_permission`
         and most of its cost,
