@@ -97,12 +97,13 @@ struct file {
 } __attribute__((preserve_access_index));
 
 // The registers of the task at the system call: the system call number
-// is in orig_ax (x86) or syscallno (arm64).  CO-RE ignores the ___suffix
-struct pt_regs___x86 {
+// is in orig_ax (x86) or syscallno (arm64).  CO-RE ignores the ___suffix.
+// The suffixes must differ from the ones of bpf_tracing.h (pt_regs___arm64)
+struct pt_regs___guard_x86 {
 	long orig_ax;
 } __attribute__((preserve_access_index));
 
-struct pt_regs___arm64 {
+struct pt_regs___guard_arm64 {
 	int syscallno;
 } __attribute__((preserve_access_index));
 
@@ -295,12 +296,12 @@ static int in_ioctl(void)
 	void *regs = (void *)bpf_task_pt_regs(task);
 	long nr = -1;
 
-	if (bpf_core_field_exists(struct pt_regs___x86, orig_ax)) {
-		nr = BPF_CORE_READ((struct pt_regs___x86 *)regs, orig_ax);
+	if (bpf_core_field_exists(struct pt_regs___guard_x86, orig_ax)) {
+		nr = BPF_CORE_READ((struct pt_regs___guard_x86 *)regs, orig_ax);
 		return nr == 16 || nr == 54;	/* x86_64, i386 */
 	}
-	if (bpf_core_field_exists(struct pt_regs___arm64, syscallno)) {
-		nr = BPF_CORE_READ((struct pt_regs___arm64 *)regs, syscallno);
+	if (bpf_core_field_exists(struct pt_regs___guard_arm64, syscallno)) {
+		nr = BPF_CORE_READ((struct pt_regs___guard_arm64 *)regs, syscallno);
 		return nr == 29 || nr == 54;	/* arm64, arm */
 	}
 	return 0;
