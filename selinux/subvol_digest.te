@@ -35,7 +35,6 @@ kernel_read_system_state(snapper_subvol_digest_plugin_t)
 
 # /.snapshots/<N>/snapshot
 allow snapper_subvol_digest_plugin_t snapperd_data_t:dir list_dir_perms;
-files_list_root(snapper_subvol_digest_plugin_t)
 
 # <snapshot>/etc/kernel/cmdline.d/90-subvol-digest.conf, and
 # /etc/subvol-digest.conf
