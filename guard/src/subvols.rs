@@ -8,10 +8,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::os::fd::RawFd;
 
-/// _IOWR(BTRFS_IOCTL_MAGIC, 17, struct btrfs_ioctl_search_args)
-const BTRFS_IOC_TREE_SEARCH: libc::c_ulong = 0xD000_9411;
-/// _IOWR(BTRFS_IOCTL_MAGIC, 18, struct btrfs_ioctl_ino_lookup_args)
-const BTRFS_IOC_INO_LOOKUP: libc::c_ulong = 0xD000_9412;
+use crate::ioctl;
 
 const ROOT_TREE_OBJECTID: u64 = 1;
 const FS_TREE_OBJECTID: u64 = 5;
@@ -45,7 +42,10 @@ struct Backref {
 /// parent subvolume, directory in the parent, and name.
 fn backrefs(fd: RawFd) -> Result<HashMap<u64, Backref>, Box<dyn Error>> {
     let mut refs = HashMap::new();
+    // The search starts at this key, and the key range is ordered by
+    // (objectid, type, offset): items of other types come back too
     let mut min_objectid = FIRST_FREE_OBJECTID;
+    let mut min_type = ROOT_BACKREF_KEY;
     let mut min_offset = 0u64;
 
     loop {
@@ -58,11 +58,11 @@ fn backrefs(fd: RawFd) -> Result<HashMap<u64, Backref>, Box<dyn Error>> {
         key[24..32].copy_from_slice(&min_offset.to_ne_bytes());
         key[32..40].copy_from_slice(&u64::MAX.to_ne_bytes()); // max_offset
         key[48..56].copy_from_slice(&u64::MAX.to_ne_bytes()); // max_transid
-        key[56..60].copy_from_slice(&ROOT_BACKREF_KEY.to_ne_bytes()); // min_type
+        key[56..60].copy_from_slice(&min_type.to_ne_bytes()); // min_type
         key[60..64].copy_from_slice(&ROOT_BACKREF_KEY.to_ne_bytes()); // max_type
         key[64..68].copy_from_slice(&u32::MAX.to_ne_bytes()); // nr_items
 
-        let ret = unsafe { libc::ioctl(fd, BTRFS_IOC_TREE_SEARCH, args.as_mut_ptr()) };
+        let ret = unsafe { libc::ioctl(fd, ioctl::TREE_SEARCH as _, args.as_mut_ptr()) };
         if ret < 0 {
             return Err(format!("tree search: {}", std::io::Error::last_os_error()).into());
         }
@@ -73,7 +73,7 @@ fn backrefs(fd: RawFd) -> Result<HashMap<u64, Backref>, Box<dyn Error>> {
         }
 
         let mut pos = SEARCH_KEY_SIZE;
-        let (mut last_objectid, mut last_offset) = (min_objectid, min_offset);
+        let (mut last_objectid, mut last_type, mut last_offset) = (0, 0, 0);
         for _ in 0..nr_items {
             let objectid = ne_u64(buf, pos + 8);
             let offset = ne_u64(buf, pos + 16);
@@ -81,7 +81,7 @@ fn backrefs(fd: RawFd) -> Result<HashMap<u64, Backref>, Box<dyn Error>> {
             let len = ne_u32(buf, pos + 28) as usize;
             let data = &buf[pos + SEARCH_HEADER_SIZE..pos + SEARCH_HEADER_SIZE + len];
             pos += SEARCH_HEADER_SIZE + len;
-            (last_objectid, last_offset) = (objectid, offset);
+            (last_objectid, last_type, last_offset) = (objectid, item_type, offset);
 
             // The key range can include other item types
             if item_type != ROOT_BACKREF_KEY || len < ROOT_REF_SIZE {
@@ -99,16 +99,19 @@ fn backrefs(fd: RawFd) -> Result<HashMap<u64, Backref>, Box<dyn Error>> {
             );
         }
 
-        // Continue after the last item
-        if last_offset == u64::MAX {
-            if last_objectid == u64::MAX {
-                return Ok(refs);
-            }
-            min_objectid = last_objectid + 1;
-            min_offset = 0;
+        // Continue right after the last item, with its type.  Starting
+        // before it returns the same items again, forever
+        if last_type < ROOT_BACKREF_KEY {
+            // The ROOT_BACKREF of this subvolume is still to come
+            (min_objectid, min_type, min_offset) = (last_objectid, ROOT_BACKREF_KEY, 0);
+        } else if last_type == ROOT_BACKREF_KEY && last_offset < u64::MAX {
+            (min_objectid, min_type, min_offset) =
+                (last_objectid, ROOT_BACKREF_KEY, last_offset + 1);
+        } else if last_objectid < u64::MAX {
+            // Past the ROOT_BACKREF items of this subvolume
+            (min_objectid, min_type, min_offset) = (last_objectid + 1, 0, 0);
         } else {
-            min_objectid = last_objectid;
-            min_offset = last_offset + 1;
+            return Ok(refs);
         }
     }
 }
@@ -119,7 +122,7 @@ fn ino_path(fd: RawFd, tree: u64, dirid: u64) -> Result<String, Box<dyn Error>> 
     let mut args = [0u64; 512];
     args[0] = tree;
     args[1] = dirid;
-    let ret = unsafe { libc::ioctl(fd, BTRFS_IOC_INO_LOOKUP, args.as_mut_ptr()) };
+    let ret = unsafe { libc::ioctl(fd, ioctl::INO_LOOKUP as _, args.as_mut_ptr()) };
     if ret < 0 {
         return Err(format!("inode lookup: {}", std::io::Error::last_os_error()).into());
     }

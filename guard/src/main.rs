@@ -17,6 +17,7 @@ use clap::Parser;
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
 use libbpf_rs::{MapCore, MapFlags, MapHandle, RingBufferBuilder};
 
+mod ioctl;
 mod subvols;
 
 mod skel {
@@ -35,8 +36,8 @@ struct Cli {
 
     /// Protect the block devices under the root file system: all the
     /// devices of the file system (btrfs RAID too), and the devices
-    /// under them (for example dm-crypt, LVM or MD RAID).  This refuses
-    /// LUKS header changes too
+    /// under them (for example dm-crypt, LVM or MD RAID), and the whole
+    /// disk of each partition.  This refuses LUKS header changes too
     #[arg(long)]
     root_devices: bool,
 
@@ -103,16 +104,13 @@ impl SubvolKey {
     }
 }
 
-/// _IOR(BTRFS_IOCTL_MAGIC, 31, struct btrfs_ioctl_fs_info_args)
-const BTRFS_IOC_FS_INFO: libc::c_ulong = 0x8400_941F;
-
 /// fsid of the btrfs file system that contains `path`.  The kernel
 /// copies it to the super block (s_uuid), where the BPF programs read
 /// it.
 fn fsid(path: &Path) -> Result<[u8; 16], Box<dyn Error>> {
     let dir = File::open(path)?;
     let mut args = [0u8; 1024];
-    let ret = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_FS_INFO, args.as_mut_ptr()) };
+    let ret = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::FS_INFO as _, args.as_mut_ptr()) };
     if ret < 0 {
         return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()).into());
     }
@@ -121,8 +119,6 @@ fn fsid(path: &Path) -> Result<[u8; 16], Box<dyn Error>> {
     Ok(fsid)
 }
 
-/// _IOWR(BTRFS_IOCTL_MAGIC, 18, struct btrfs_ioctl_ino_lookup_args)
-const BTRFS_IOC_INO_LOOKUP: libc::c_ulong = 0xD000_9412;
 const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
 
 /// Id of the subvolume whose root directory is `path`.
@@ -130,7 +126,7 @@ fn subvol_id(path: &Path) -> Result<u64, Box<dyn Error>> {
     let dir = File::open(path)?;
     let mut args = [0u64; 512];
     args[1] = BTRFS_FIRST_FREE_OBJECTID;
-    let ret = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_INO_LOOKUP, args.as_mut_ptr()) };
+    let ret = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::INO_LOOKUP as _, args.as_mut_ptr()) };
     if ret < 0 {
         return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()).into());
     }
@@ -187,11 +183,20 @@ fn device_stack(device: &Path) -> Vec<PathBuf> {
     let Some(name) = device.file_name() else {
         return devices;
     };
-    let slaves = Path::new("/sys/class/block").join(name).join("slaves");
-    if let Ok(entries) = fs::read_dir(slaves) {
+    let sys = Path::new("/sys/class/block").join(name);
+    if let Ok(entries) = fs::read_dir(sys.join("slaves")) {
         for entry in entries.flatten() {
             devices.extend(device_stack(&Path::new("/dev").join(entry.file_name())));
         }
+    }
+    // A partition: protect the whole disk too, or a write at the offset
+    // of the partition changes it.  In sysfs the disk is the parent
+    // directory of the partition
+    if sys.join("partition").exists()
+        && let Ok(real) = fs::canonicalize(&sys)
+        && let Some(disk) = real.parent().and_then(Path::file_name)
+    {
+        devices.push(Path::new("/dev").join(disk));
     }
     devices
 }

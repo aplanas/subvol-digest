@@ -20,11 +20,17 @@
 // not need a vmlinux.h made from the kernel of the build host.
 
 #include <linux/bpf.h>
+#include <linux/btrfs.h>
+#include <linux/fs.h>
+#include <linux/nvme_ioctl.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 
-#define BTRFS_IOC_SUBVOL_SETFLAGS 0x4008941AU
+// The ioctl numbers come from the uapi headers, so they have the
+// encoding of the architecture of the build.  SG_IO is the same on all
+// of them, and scsi/sg.h is a libc header
+#define SG_IO 0x2285
 #define BTRFS_SUBVOL_RDONLY (1ULL << 1)
 #define FMODE_WRITE 0x2
 #define S_IFMT 00170000
@@ -47,6 +53,7 @@
 #define OP_RENAME 5
 #define OP_SETATTR 6
 #define OP_XATTR 7
+#define OP_IOCTL 8
 
 // Keep in sync with print_event in main.rs
 #define GUARD_PIN 1
@@ -241,25 +248,95 @@ static int check_pins(struct inode *dir, struct dentry *dentry)
 	return -EPERM;
 }
 
+// Ioctls that change the files of a subvolume without the inode hooks:
+// inode flags (chattr), defrag (extents), dedupe (extents of the
+// source), and new subvolumes inside it (a deleted /etc of an old
+// snapshot could be created again).  Deleting a subvolume stays
+// allowed: snapper deletes old snapshots
+static int changes_files(unsigned int cmd, int compat)
+{
+	if (compat && cmd == FS_IOC32_SETFLAGS)
+		return 1;
+	switch (cmd) {
+	case FS_IOC_SETFLAGS:
+	case FS_IOC_FSSETXATTR:
+	case FIDEDUPERANGE:
+	case BTRFS_IOC_DEFRAG:
+	case BTRFS_IOC_DEFRAG_RANGE:
+	case BTRFS_IOC_SUBVOL_CREATE:
+	case BTRFS_IOC_SUBVOL_CREATE_V2:
+	case BTRFS_IOC_SNAP_CREATE:
+	case BTRFS_IOC_SNAP_CREATE_V2:
+		return 1;
+	}
+	return 0;
+}
+
+// SCSI and NVMe passthrough: they write to the device on a read-only
+// file descriptor
+static int is_passthrough(unsigned int cmd)
+{
+	switch (cmd) {
+	case SG_IO:
+	case NVME_IOCTL_ADMIN_CMD:
+	case NVME_IOCTL_SUBMIT_IO:
+	case NVME_IOCTL_IO_CMD:
+	case NVME_IOCTL_ADMIN64_CMD:
+	case NVME_IOCTL_IO64_CMD:
+	case NVME_IOCTL_IO64_CMD_VEC:
+		return 1;
+	}
+	return 0;
+}
+
+static int check_ioctl(struct file *file, unsigned int cmd, unsigned long arg, int compat)
+{
+	struct inode *inode = file->f_inode;
+	struct subvol_key key;
+	__u64 flags = 0;
+	__u32 dev;
+
+	if ((inode->i_mode & S_IFMT) == S_IFBLK) {
+		dev = inode->i_rdev;
+		if (!is_passthrough(cmd) || !bpf_map_lookup_elem(&protected_devs, &dev))
+			return 0;
+		send_event(EVENT_BLKOPEN, 0, cmd, dev, 1);
+		return -EPERM;
+	}
+
+	if (!btrfs_subvol(inode, &key))
+		return 0;
+
+	// The booted snapshot cannot change its flags at all.  Checking
+	// the new flags is not safe: btrfs reads them again from user
+	// memory, and another thread can change them in between
+	if (cmd == BTRFS_IOC_SUBVOL_SETFLAGS) {
+		int denied = bpf_map_lookup_elem(&readonly_subvols, &key) != NULL;
+
+		// Only for the log
+		bpf_probe_read_user(&flags, sizeof(flags), (void *)arg);
+		send_event(EVENT_SETFLAGS, key.subvol, flags, 0, denied);
+		return denied ? -EPERM : 0;
+	}
+
+	if (changes_files(cmd, compat) && bpf_map_lookup_elem(&protected_subvols, &key)) {
+		send_event(EVENT_WRITE, key.subvol, OP_IOCTL, cmd, 1);
+		return -EPERM;
+	}
+	return 0;
+}
+
 SEC("lsm/file_ioctl")
 int BPF_PROG(guard_ioctl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
 {
-	struct subvol_key key;
-	__u64 flags = 0;
-	__u32 denied = 0;
+	return ret ? ret : check_ioctl(file, cmd, arg, 0);
+}
 
-	if (ret != 0 || cmd != BTRFS_IOC_SUBVOL_SETFLAGS)
-		return ret;
-
-	if (!btrfs_subvol(file->f_inode, &key))
-		return 0;
-	bpf_probe_read_user(&flags, sizeof(flags), (void *)arg);
-
-	if (!(flags & BTRFS_SUBVOL_RDONLY) && bpf_map_lookup_elem(&readonly_subvols, &key))
-		denied = 1;
-
-	send_event(EVENT_SETFLAGS, key.subvol, flags, 0, denied);
-	return denied ? -EPERM : 0;
+// 32-bit processes use this hook (Linux 6.8 and later)
+SEC("lsm/file_ioctl_compat")
+int BPF_PROG(guard_ioctl_compat, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+	return ret ? ret : check_ioctl(file, cmd, arg, 1);
 }
 
 SEC("lsm/file_open")
