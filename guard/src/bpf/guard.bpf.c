@@ -149,7 +149,7 @@ struct {
 } protected_devs SEC(".maps");
 
 // The bpffs directory of the pinned links.  Keep in sync with
-// GuardDir in main.rs
+// guard_dir in main.rs
 struct guard_dir {
 	__u32 dev;	/* kernel dev_t of the bpffs */
 	__u32 pad;
@@ -239,9 +239,13 @@ static int is_guard_dir(struct inode *inode)
 	return bpf_map_lookup_elem(&guard_dirs, &key) != NULL;
 }
 
-// Refuse to remove or rename the pinned links, or their directory
+// Refuse to remove or rename the pinned links, or their directory.
+// The directory and the entry are on the same file system, so only a
+// bpffs needs the lookups
 static int check_pins(struct inode *dir, struct dentry *dentry)
 {
+	if (!dir || BPF_CORE_READ(dir, i_sb, s_magic) != BPF_FS_MAGIC)
+		return 0;
 	if (!is_guard_dir(dir) && !is_guard_dir(BPF_CORE_READ(dentry, d_inode)))
 		return 0;
 	send_event(EVENT_GUARD, 0, GUARD_PIN, 0, 1);
@@ -249,8 +253,8 @@ static int check_pins(struct inode *dir, struct dentry *dentry)
 }
 
 // Ioctls that change the files of a subvolume without the inode hooks:
-// inode flags (chattr), defrag (extents), dedupe (extents of the
-// source), and new subvolumes inside it (a deleted /etc of an old
+// inode flags (chattr), defrag (extents), dedupe, and new subvolumes
+// inside it (a deleted /etc of an old
 // snapshot could be created again).  Deleting a subvolume stays
 // allowed: snapper deletes old snapshots
 static int changes_files(unsigned int cmd, int compat)
@@ -260,6 +264,8 @@ static int changes_files(unsigned int cmd, int compat)
 	switch (cmd) {
 	case FS_IOC_SETFLAGS:
 	case FS_IOC_FSSETXATTR:
+	// The hook only sees the source of a dedupe, not the destinations
+	// (see "Limits" in docs/system.md)
 	case FIDEDUPERANGE:
 	case BTRFS_IOC_DEFRAG:
 	case BTRFS_IOC_DEFRAG_RANGE:
@@ -289,20 +295,26 @@ static int is_passthrough(unsigned int cmd)
 	return 0;
 }
 
+// Refuse a write to a protected block device
+static int check_dev(__u32 dev)
+{
+	if (!bpf_map_lookup_elem(&protected_devs, &dev))
+		return 0;
+	send_event(EVENT_BLKOPEN, 0, 0, dev, 1);
+	return -EPERM;
+}
+
 static int check_ioctl(struct file *file, unsigned int cmd, unsigned long arg, int compat)
 {
 	struct inode *inode = file->f_inode;
 	struct subvol_key key;
-	__u64 flags = 0;
-	__u32 dev;
 
-	if ((inode->i_mode & S_IFMT) == S_IFBLK) {
-		dev = inode->i_rdev;
-		if (!is_passthrough(cmd) || !bpf_map_lookup_elem(&protected_devs, &dev))
-			return 0;
-		send_event(EVENT_BLKOPEN, 0, cmd, dev, 1);
-		return -EPERM;
-	}
+	// Most ioctls are not of interest: test cmd before reading memory
+	if (cmd != BTRFS_IOC_SUBVOL_SETFLAGS && !changes_files(cmd, compat) && !is_passthrough(cmd))
+		return 0;
+
+	if ((inode->i_mode & S_IFMT) == S_IFBLK)
+		return is_passthrough(cmd) ? check_dev(inode->i_rdev) : 0;
 
 	if (!btrfs_subvol(inode, &key))
 		return 0;
@@ -312,6 +324,7 @@ static int check_ioctl(struct file *file, unsigned int cmd, unsigned long arg, i
 	// memory, and another thread can change them in between
 	if (cmd == BTRFS_IOC_SUBVOL_SETFLAGS) {
 		int denied = bpf_map_lookup_elem(&readonly_subvols, &key) != NULL;
+		__u64 flags = 0;
 
 		// Only for the log
 		bpf_probe_read_user(&flags, sizeof(flags), (void *)arg);
@@ -343,21 +356,14 @@ SEC("lsm/file_open")
 int BPF_PROG(guard_open, struct file *file, int ret)
 {
 	struct inode *inode = file->f_inode;
-	__u32 dev;
 
 	if (ret != 0)
 		return ret;
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
-	if ((inode->i_mode & S_IFMT) != S_IFBLK)
-		return check_write(inode, OP_OPEN);
-
-	dev = inode->i_rdev;
-	if (!bpf_map_lookup_elem(&protected_devs, &dev))
-		return 0;
-
-	send_event(EVENT_BLKOPEN, 0, 0, dev, 1);
-	return -EPERM;
+	if ((inode->i_mode & S_IFMT) == S_IFBLK)
+		return check_dev(inode->i_rdev);
+	return check_write(inode, OP_OPEN);
 }
 
 SEC("lsm/inode_create")
@@ -394,22 +400,23 @@ int BPF_PROG(guard_link, struct dentry *old_dentry, struct inode *dir, struct de
 	return ret ? ret : check_dentry(old_dentry, OP_LINK);
 }
 
+static int check_remove(struct inode *dir, struct dentry *dentry)
+{
+	int ret = check_write(dir, OP_UNLINK);
+
+	return ret ? ret : check_pins(dir, dentry);
+}
+
 SEC("lsm/inode_unlink")
 int BPF_PROG(guard_unlink, struct inode *dir, struct dentry *dentry, int ret)
 {
-	if (ret)
-		return ret;
-	ret = check_write(dir, OP_UNLINK);
-	return ret ? ret : check_pins(dir, dentry);
+	return ret ? ret : check_remove(dir, dentry);
 }
 
 SEC("lsm/inode_rmdir")
 int BPF_PROG(guard_rmdir, struct inode *dir, struct dentry *dentry, int ret)
 {
-	if (ret)
-		return ret;
-	ret = check_write(dir, OP_UNLINK);
-	return ret ? ret : check_pins(dir, dentry);
+	return ret ? ret : check_remove(dir, dentry);
 }
 
 SEC("lsm/inode_rename")
@@ -418,12 +425,13 @@ int BPF_PROG(guard_rename, struct inode *old_dir, struct dentry *old_dentry,
 {
 	if (ret)
 		return ret;
-	ret = check_write(old_dir, OP_RENAME);
-	if (!ret)
-		ret = check_write(new_dir, OP_RENAME);
-	if (!ret)
-		ret = check_pins(old_dir, old_dentry);
-	return ret ? ret : check_pins(new_dir, new_dentry);
+	if ((ret = check_write(old_dir, OP_RENAME)))
+		return ret;
+	if (new_dir != old_dir && (ret = check_write(new_dir, OP_RENAME)))
+		return ret;
+	if ((ret = check_pins(old_dir, old_dentry)))
+		return ret;
+	return check_pins(new_dir, new_dentry);
 }
 
 SEC("lsm/inode_setattr")
